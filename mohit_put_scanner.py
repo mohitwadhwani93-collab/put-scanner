@@ -1,4 +1,3 @@
-```python
 import calendar
 from datetime import datetime, timedelta, timezone
 import os
@@ -181,7 +180,7 @@ def send_telegram(message: str) -> None:
     if not token or not chat_id:
         print(message)
         return
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    url = f"[https://api.telegram.org/bot](https://api.telegram.org/bot){token}/sendMessage"
     resp = requests.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}, timeout=20)
     resp.raise_for_status()
 
@@ -230,4 +229,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-```
