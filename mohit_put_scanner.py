@@ -1,10 +1,12 @@
+```python
 import calendar
-import os
 from datetime import datetime, timedelta, timezone
+import os
 import requests
 import pandas as pd
 import yfinance as yf
 
+# Liquid NSE F&O universe (add or remove symbols as needed)
 FNO_SYMBOLS = [
     "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "BHARTIARTL", "SBIN",
     "LT", "ITC", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "HINDUNILVR", "MARUTI",
@@ -23,16 +25,19 @@ FNO_SYMBOLS = [
 ]
 
 
-def get_expiry_month() -> str:
-    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
-    last_day = calendar.monthrange(ist_now.year, ist_now.month)[1]
-    expiry = ist_now.replace(day=last_day)
-    while expiry.weekday() != 1:  # Last Tuesday (NSE monthly F&O expiry)
+def get_expiry_month(min_dte: int = 15) -> str:
+    ist = timezone(timedelta(hours=5, minutes=30))
+    today = datetime.now(ist).date()
+    year, month = today.year, today.month
+    last_day = calendar.monthrange(year, month)[1]
+    expiry = datetime(year, month, last_day).date()
+    while expiry.weekday() != 1:  # Tuesday (NSE monthly F&O expiry)
         expiry -= timedelta(days=1)
-    if (expiry - ist_now).days >= 15:
-        return ist_now.strftime("%b").upper()
-    next_month = ist_now.replace(day=28) + timedelta(days=4)
-    return next_month.strftime("%b").upper()
+    if (expiry - today).days >= min_dte:
+        return expiry.strftime("%b").upper()
+    next_month = 1 if month == 12 else month + 1
+    next_year = year + 1 if month == 12 else year
+    return datetime(next_year, next_month, 1).strftime("%b").upper()
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -56,6 +61,7 @@ def suggest_put_strike(price: float) -> int:
         step = 50
     else:
         step = 100
+    # Slightly ITM or ATM PUT (round up to nearest strike step)
     return int(round((price + step * 0.25) / step) * step)
 
 
@@ -85,6 +91,7 @@ def evaluate_stock(symbol: str) -> dict | None:
         curr_rsi = float(rsi14.iloc[-1])
         curr_avg_vol = float(avg_vol20.iloc[-1])
 
+        # Prior 10 trading days (excluding today's forming/latest bar)
         high_10 = float(high.iloc[-11:-1].max())
         low_10 = float(low.iloc[-11:-1].min())
         if low_10 <= 0 or curr_avg_vol <= 0:
@@ -95,6 +102,7 @@ def evaluate_stock(symbol: str) -> dict | None:
         vol_ratio = curr_vol / curr_avg_vol
         dist_to_ema_pct = ((curr_close - curr_ema20) / curr_close) * 100.0
 
+        # Core Mohit Positional PUT Rules (Resistance Base Rejection)
         if not (
             curr_close > curr_ema20
             and 52.0 <= curr_rsi <= 70.0
@@ -103,6 +111,7 @@ def evaluate_stock(symbol: str) -> dict | None:
         ):
             return None
 
+        # Risk:Reward calculation (Entry = curr_close, SL = 0.5% above 10-day high, Target = Daily 20 EMA)
         sl_price = round(high_10 * 1.005, 2)
         target_price = round(curr_ema20, 2)
         risk = sl_price - curr_close
@@ -111,12 +120,19 @@ def evaluate_stock(symbol: str) -> dict | None:
             return None
         rr_ratio = reward / risk
 
+        # Estimated Option Premium Move (~0.55 Delta for ATM / 1-2 ITM PUT)
+        opt_sl_move = round(risk * 0.55, 2)
+        opt_tgt_move = round(reward * 0.55, 2)
+
+        # Conviction Score (0-100) to automatically pick the BEST trade
         score = 0
+        # 1. Red rejection candle (max 30 pts)
         if curr_close < curr_open and pct_chg < 0:
             score += 30
         elif pct_chg < 0 or curr_close < curr_open:
             score += 15
 
+        # 2. Selling volume expansion (max 25 pts)
         if vol_ratio >= 1.5:
             score += 25
         elif vol_ratio >= 1.2:
@@ -124,6 +140,7 @@ def evaluate_stock(symbol: str) -> dict | None:
         elif vol_ratio >= 0.9:
             score += 10
 
+        # 3. Mean-reversion room & Risk:Reward (max 25 pts)
         if rr_ratio >= 1.8 and dist_to_ema_pct >= 2.0:
             score += 25
         elif rr_ratio >= 1.2 and dist_to_ema_pct >= 1.5:
@@ -131,6 +148,7 @@ def evaluate_stock(symbol: str) -> dict | None:
         elif dist_to_ema_pct >= 1.0:
             score += 8
 
+        # 4. Tightness of 10-day ceiling box (max 20 pts)
         if range_pct <= 5.0:
             score += 20
         elif range_pct <= 7.5:
@@ -147,6 +165,8 @@ def evaluate_stock(symbol: str) -> dict | None:
             "range_pct": round(range_pct, 1),
             "sl": sl_price,
             "target": target_price,
+            "opt_sl_move": opt_sl_move,
+            "opt_tgt_move": opt_tgt_move,
             "rr": round(rr_ratio, 2),
             "put_strike": suggest_put_strike(curr_close),
             "score": score,
@@ -193,6 +213,7 @@ def main() -> None:
             f"• Spot Entry: ₹{m['close']} ({m['pct_chg']:+}%)\n"
             f"• Stop-Loss (Resistance): ₹{m['sl']}\n"
             f"• Target (20 EMA): ₹{m['target']}\n"
+            f"• Est. Option Move (~0.55Δ): SL -₹{m['opt_sl_move']} | Target +₹{m['opt_tgt_move']}\n"
             f"• R:R = 1:{m['rr']} | Vol: {m['vol_ratio']}x | RSI: {m['rsi']} | Score: {m['score']}/100\n"
         )
 
@@ -209,3 +230,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
