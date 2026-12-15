@@ -23,10 +23,11 @@ FNO_SYMBOLS = [
     "AMBUJACEM", "ULTRACEMCO", "GRASIM", "INDUSTOWER", "INDIGO", "BSE", "MCX",
 ]
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
 
 def get_expiry_month(min_dte: int = 15) -> str:
-    ist = timezone(timedelta(hours=5, minutes=30))
-    today = datetime.now(ist).date()
+    today = datetime.now(IST).date()
     year, month = today.year, today.month
     last_day = calendar.monthrange(year, month)[1]
     expiry = datetime(year, month, last_day).date()
@@ -37,6 +38,28 @@ def get_expiry_month(min_dte: int = 15) -> str:
     next_month = 1 if month == 12 else month + 1
     next_year = year + 1 if month == 12 else year
     return datetime(next_year, next_month, 1).strftime("%b").upper()
+
+
+def has_upcoming_earnings(symbol: str, days_ahead: int = 14) -> bool:
+    try:
+        cal = yf.Ticker(f"{symbol}.NS").calendar
+        if not cal or not isinstance(cal, dict):
+            return False
+        dates = cal.get("Earnings Date")
+        if not dates:
+            return False
+        if not isinstance(dates, (list, tuple)):
+            dates = [dates]
+        today = datetime.now(IST).date()
+        cutoff = today + timedelta(days=days_ahead)
+        for d in dates:
+            if hasattr(d, "date"):
+                d = d.date()
+            if today <= d <= cutoff:
+                return True
+        return False
+    except Exception:
+        return False
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -72,6 +95,18 @@ def evaluate_stock(symbol: str) -> dict | None:
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
 
+        now_ist = datetime.now(IST)
+        today_date = now_ist.date()
+        last_bar_date = df.index[-1].date()
+
+        # Detect live intraday market hours (09:15 to 15:25 IST) on a trading day
+        in_market_hours = (
+            (now_ist.hour == 9 and now_ist.minute >= 15)
+            or (10 <= now_ist.hour < 15)
+            or (now_ist.hour == 15 and now_ist.minute < 25)
+        )
+        use_morning_gap_filter = in_market_hours and (last_bar_date == today_date)
+
         close = df["Close"]
         high = df["High"]
         low = df["Low"]
@@ -82,42 +117,68 @@ def evaluate_stock(symbol: str) -> dict | None:
         rsi14 = compute_rsi(close, 14)
         avg_vol20 = vol.rolling(20).mean()
 
-        curr_close = float(close.iloc[-1])
-        prev_close = float(close.iloc[-2])
-        curr_open = float(open_p.iloc[-1])
-        curr_vol = float(vol.iloc[-1])
-        curr_ema20 = float(ema20.iloc[-1])
-        curr_rsi = float(rsi14.iloc[-1])
-        curr_avg_vol = float(avg_vol20.iloc[-1])
+        if use_morning_gap_filter:
+            # Evaluate setup on yesterday's confirmed EOD close, then filter on today's live open
+            setup_idx = -2
+            prev_idx = -3
+            high_10 = float(high.iloc[-12:-2].max())
+            low_10 = float(low.iloc[-12:-2].min())
+            entry_price = float(close.iloc[-1])
+            today_open = float(open_p.iloc[-1])
+        else:
+            # EOD / After-hours mode
+            setup_idx = -1
+            prev_idx = -2
+            high_10 = float(high.iloc[-11:-1].max())
+            low_10 = float(low.iloc[-11:-1].min())
+            entry_price = float(close.iloc[-1])
+            today_open = float(open_p.iloc[-1])
 
-        # Prior 10 trading days (excluding today's forming/latest bar)
-        high_10 = float(high.iloc[-11:-1].max())
-        low_10 = float(low.iloc[-11:-1].min())
-        if low_10 <= 0 or curr_avg_vol <= 0:
+        setup_close = float(close.iloc[setup_idx])
+        setup_prev_close = float(close.iloc[prev_idx])
+        setup_open = float(open_p.iloc[setup_idx])
+        setup_vol = float(vol.iloc[setup_idx])
+        setup_ema20 = float(ema20.iloc[setup_idx])
+        setup_rsi = float(rsi14.iloc[setup_idx])
+        setup_avg_vol = float(avg_vol20.iloc[setup_idx])
+
+        if low_10 <= 0 or setup_avg_vol <= 0:
             return None
 
         range_pct = ((high_10 - low_10) / low_10) * 100.0
-        pct_chg = ((curr_close - prev_close) / prev_close) * 100.0
-        vol_ratio = curr_vol / curr_avg_vol
-        dist_to_ema_pct = ((curr_close - curr_ema20) / curr_close) * 100.0
+        pct_chg = ((setup_close - setup_prev_close) / setup_prev_close) * 100.0
+        vol_ratio = setup_vol / setup_avg_vol
 
-        # Core Mohit Positional PUT Rules (Resistance Base Rejection)
+        # Core Mohit Positional PUT Rules (Resistance Base Rejection on confirmed EOD)
         if not (
-            curr_close > curr_ema20
-            and 52.0 <= curr_rsi <= 70.0
+            setup_close > setup_ema20
+            and 52.0 <= setup_rsi <= 70.0
             and range_pct <= 10.0
-            and curr_close <= high_10
+            and setup_close <= high_10
         ):
             return None
 
-        # Risk:Reward calculation (Entry = curr_close, SL = 0.5% above 10-day high, Target = Daily 20 EMA)
+        # Levels from confirmed resistance base & 20 EMA
         sl_price = round(high_10 * 1.005, 2)
-        target_price = round(curr_ema20, 2)
-        risk = sl_price - curr_close
-        reward = curr_close - target_price
+        target_price = round(setup_ema20, 2)
+
+        # Morning Gap-Up / Gap-Down Auto-Reject
+        if use_morning_gap_filter:
+            if today_open >= sl_price or entry_price >= sl_price:
+                return None  # Gap-up broke resistance SL
+            if entry_price <= target_price:
+                return None  # Gap-down already hit 20 EMA target
+
+        risk = sl_price - entry_price
+        reward = entry_price - target_price
         if risk <= 0 or reward <= 0:
             return None
+
         rr_ratio = reward / risk
+        if rr_ratio < 1.2:
+            return None  # Skip poor R:R setups
+
+        dist_to_ema_pct = ((entry_price - target_price) / entry_price) * 100.0
 
         # Estimated Option Premium Move (~0.55 Delta for ATM / 1-2 ITM PUT)
         opt_sl_move = round(risk * 0.55, 2)
@@ -126,9 +187,9 @@ def evaluate_stock(symbol: str) -> dict | None:
         # Conviction Score (0-100) to automatically pick the BEST trade
         score = 0
         # 1. Red rejection candle (max 30 pts)
-        if curr_close < curr_open and pct_chg < 0:
+        if setup_close < setup_open and pct_chg < 0:
             score += 30
-        elif pct_chg < 0 or curr_close < curr_open:
+        elif pct_chg < 0 or setup_close < setup_open:
             score += 15
 
         # 2. Selling volume expansion (max 25 pts)
@@ -155,11 +216,15 @@ def evaluate_stock(symbol: str) -> dict | None:
         else:
             score += 8
 
+        gap_pct = round(((entry_price - setup_close) / setup_close) * 100.0, 2) if use_morning_gap_filter else 0.0
+
         return {
             "symbol": symbol,
-            "close": round(curr_close, 2),
+            "close": round(entry_price, 2),
             "pct_chg": round(pct_chg, 2),
-            "rsi": round(curr_rsi, 1),
+            "gap_pct": gap_pct,
+            "morning_mode": use_morning_gap_filter,
+            "rsi": round(setup_rsi, 1),
             "vol_ratio": round(vol_ratio, 2),
             "range_pct": round(range_pct, 1),
             "sl": sl_price,
@@ -167,7 +232,7 @@ def evaluate_stock(symbol: str) -> dict | None:
             "opt_sl_move": opt_sl_move,
             "opt_tgt_move": opt_tgt_move,
             "rr": round(rr_ratio, 2),
-            "put_strike": suggest_put_strike(curr_close),
+            "put_strike": suggest_put_strike(entry_price),
             "score": score,
         }
     except Exception:
@@ -187,29 +252,43 @@ def send_telegram(message: str) -> None:
 
 def main() -> None:
     expiry_month = get_expiry_month()
-    matches = []
+    raw_matches = []
     for sym in FNO_SYMBOLS:
         res = evaluate_stock(sym)
         if res:
-            matches.append(res)
+            raw_matches.append(res)
 
-    matches.sort(key=lambda x: (x["score"], x["rr"]), reverse=True)
+    raw_matches.sort(key=lambda x: (x["score"], x["rr"]), reverse=True)
+
+    # Filter out stocks with upcoming earnings in next 14 days (avoid IV crush)
+    matches = []
+    skipped_earnings = []
+    for m in raw_matches:
+        if has_upcoming_earnings(m["symbol"], days_ahead=14):
+            skipped_earnings.append(m["symbol"])
+        else:
+            matches.append(m)
 
     if not matches:
-        send_telegram(
+        msg = (
             "📊 *Mohit Positional Setup (PUT Scan)*\n\n"
-            "Aaj koi high-conviction PUT Resistance Base Rejection setup match nahi hua. No trade day!"
+            "Aaj koi high-conviction PUT Resistance Base Rejection setup pass nahi hua (Gap/R:R/Earnings filter ke baad). No trade day!"
         )
+        if skipped_earnings:
+            msg += f"\n\n🚫 *Skipped (Upcoming Earnings):* {', '.join(skipped_earnings[:5])}"
+        send_telegram(msg)
         return
 
     top_picks = matches[:2]
-    lines = ["🎯 *Mohit Positional Setup — Best PUT Trades*\n"]
+    mode_tag = "Morning Gap-Checked" if top_picks[0]["morning_mode"] else "EOD Scan"
+    lines = [f"🎯 *Mohit Positional Setup — Best PUT Trades ({mode_tag})*\n"]
 
     for idx, m in enumerate(top_picks, 1):
         badge = "🥇 BEST PICK" if idx == 1 else "🥈 RUNNER-UP"
+        gap_info = f" | Morning Move: {m['gap_pct']:+}%" if m["morning_mode"] else f" ({m['pct_chg']:+}%)"
         lines.append(
             f"{badge}: *{m['symbol']} {expiry_month} {m['put_strike']} PE*\n"
-            f"• Spot Entry: ₹{m['close']} ({m['pct_chg']:+}%)\n"
+            f"• Spot Entry: ₹{m['close']}{gap_info}\n"
             f"• Stop-Loss (Resistance): ₹{m['sl']}\n"
             f"• Target (20 EMA): ₹{m['target']}\n"
             f"• Est. Option Move (~0.55Δ): SL -₹{m['opt_sl_move']} | Target +₹{m['opt_tgt_move']}\n"
@@ -220,8 +299,11 @@ def main() -> None:
         others = ", ".join(f"{m['symbol']} ({m['score']})" for m in matches[2:6])
         lines.append(f"📋 *Other Watchlist Matches ({len(matches)-2}):* {others}\n")
 
+    if skipped_earnings:
+        lines.append(f"🚫 *Auto-Skipped (Earnings <14d):* {', '.join(skipped_earnings[:5])}\n")
+
     lines.append(
-        "⚠️ *Entry Checklist:* Check no upcoming earnings, pick 15–20+ DTE (tight spread), max 1–2% risk."
+        "⚠️ *Quick Check:* Tight Bid-Ask spread & max 1–2% capital risk."
     )
 
     send_telegram("\n".join(lines))
