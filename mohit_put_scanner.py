@@ -1,4 +1,6 @@
+import calendar
 import os
+from datetime import datetime, timedelta, timezone
 import requests
 import pandas as pd
 import yfinance as yf
@@ -19,6 +21,18 @@ FNO_SYMBOLS = [
     "VBL", "UNITDSPR", "TRENT", "PAGEIND", "PIIND", "UPL", "APLAPOLLO",
     "AMBUJACEM", "ULTRACEMCO", "GRASIM", "INDUSTOWER", "INDIGO", "BSE", "MCX",
 ]
+
+
+def get_expiry_month() -> str:
+    ist_now = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+    last_day = calendar.monthrange(ist_now.year, ist_now.month)[1]
+    expiry = ist_now.replace(day=last_day)
+    while expiry.weekday() != 1:  # Last Tuesday (NSE monthly F&O expiry)
+        expiry -= timedelta(days=1)
+    if (expiry - ist_now).days >= 15:
+        return ist_now.strftime("%b").upper()
+    next_month = ist_now.replace(day=28) + timedelta(days=4)
+    return next_month.strftime("%b").upper()
 
 
 def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
@@ -153,6 +167,7 @@ def send_telegram(message: str) -> None:
 
 
 def main() -> None:
+    expiry_month = get_expiry_month()
     matches = []
     for sym in FNO_SYMBOLS:
         res = evaluate_stock(sym)
@@ -174,7 +189,7 @@ def main() -> None:
     for idx, m in enumerate(top_picks, 1):
         badge = "🥇 BEST PICK" if idx == 1 else "🥈 RUNNER-UP"
         lines.append(
-            f"{badge}: *{m['symbol']} {m['put_strike']} PE*\n"
+            f"{badge}: *{m['symbol']} {expiry_month} {m['put_strike']} PE*\n"
             f"• Spot Entry: ₹{m['close']} ({m['pct_chg']:+}%)\n"
             f"• Stop-Loss (Resistance): ₹{m['sl']}\n"
             f"• Target (20 EMA): ₹{m['target']}\n"
