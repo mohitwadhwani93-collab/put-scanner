@@ -1,9 +1,6 @@
 name: Mohit Positional PUT Scan
 
 on:
-  schedule:
-    # 3:20 PM IST = 09:50 UTC, Monday to Friday
-    - cron: "50 9 * * 1-5"
   workflow_dispatch:
 
 jobs:
@@ -19,11 +16,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install yfinance pandas requests
+        run: pip install --quiet yfinance pandas requests
 
       - name: Run Mohit Positional PUT Scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python mohit_put_scanner.py
-        
