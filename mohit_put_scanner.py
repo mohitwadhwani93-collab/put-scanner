@@ -5,23 +5,38 @@ import requests
 import pandas as pd
 import yfinance as yf
 
-# Liquid NSE F&O universe (add or remove symbols as needed)
-FNO_SYMBOLS = [
-    "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "INFY", "BHARTIARTL", "SBIN",
-    "LT", "ITC", "AXISBANK", "KOTAKBANK", "BAJFINANCE", "HINDUNILVR", "MARUTI",
-    "SUNPHARMA", "TITAN", "TATAMOTORS", "NTPC", "POWERGRID", "ONGC", "COALINDIA",
-    "ADANIENT", "ADANIPORTS", "ADANIENSOL", "ADANIGREEN", "TATASTEEL", "JSWSTEEL",
-    "HINDALCO", "VEDL", "SAIL", "NATIONALUM", "NMDC", "HINDZINC", "TATAPOWER",
-    "ASHOKLEY", "BAJAJ-AUTO", "HYUNDAI", "M&M", "EICHERMOT", "TVSMOTOR",
-    "HCLTECH", "WIPRO", "TECHM", "LTIM", "TATAELXSI", "OFSS", "PAYTM",
-    "DRREDDY", "CIPLA", "ALKEM", "LAURUSLABS", "DIVISLAB", "AUROPHARMA",
-    "ASTRAL", "POLYCAB", "KEI", "HAVELLS", "DIXON", "CGPOWER", "CUMMINSIND",
-    "WAAREEENER", "PREMIERENE", "PGEL", "JIOFIN", "SHRIRAMFIN", "SBICARD",
-    "MUTHOOTFIN", "MANAPPURAM", "PNBHOUSING", "LICHSGFIN", "PFC", "RECLTD",
-    "IRFC", "RVNL", "NBCC", "CONCOR", "COCHINSHIP", "BEL", "HAL", "BHEL",
-    "VBL", "UNITDSPR", "TRENT", "PAGEIND", "PIIND", "UPL", "APLAPOLLO",
-    "AMBUJACEM", "ULTRACEMCO", "GRASIM", "INDUSTOWER", "INDIGO", "BSE", "MCX",
-]
+# Full liquid NSE F&O universe (~226 symbols)
+FNO_SYMBOLS = sorted(set([
+    "ABB", "ABCAPITAL", "ABFRL", "ACC", "ADANIENSOL", "ADANIENT", "ADANIGREEN", "ADANIPORTS",
+    "ALKEM", "AMBER", "AMBUJACEM", "ANGELONE", "APLAPOLLO", "APOLLOHOSP", "ASHOKLEY", "ASIANPAINT",
+    "ASTRAL", "ATUL", "AUBANK", "AUROPHARMA", "AXISBANK", "BAJAJ-AUTO", "BAJAJFINSV", "BAJFINANCE",
+    "BANDHANBNK", "BANKBARODA", "BDL", "BEL", "BERGEPAINT", "BHARATFORG", "BHARTIARTL", "BHEL",
+    "BIOCON", "BLUESTARCO", "BOSCHLTD", "BPCL", "BRITANNIA", "BSE", "CAMS", "CANBK",
+    "CDSL", "CESC", "CGPOWER", "CHAMBLFERT", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP",
+    "COFORGE", "COLPAL", "CONCOR", "COROMANDEL", "CROMPTON", "CUMMINSIND", "CYIENT", "DABUR",
+    "DALBHARAT", "DEEPAKNTR", "DELHIVERY", "DEVYANI", "DIVISLAB", "DIXON", "DLF", "DMART",
+    "DRREDDY", "EICHERMOT", "ESCORTS", "ETERNAL", "EXIDEIND", "FEDERALBNK", "FORTIS", "GAIL",
+    "GLENMARK", "GMRAIRPORT", "GODREJCP", "GODREJPROP", "GRANULES", "GRASIM", "GRSE", "GUJGASLTD",
+    "HAL", "HAVELLS", "HCLTECH", "HDFCAMC", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO", "HINDALCO",
+    "HINDPETRO", "HINDUNILVR", "HINDZINC", "HUDCO", "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICIPRULI",
+    "IDFCFIRSTB", "IEX", "IGL", "INDHOTEL", "INDIANB", "INDIGO", "INDUSINDBK", "INDUSTOWER",
+    "INFY", "INOXWIND", "IOC", "IRCTC", "IREDA", "IRFC", "ITC", "JINDALSTEL",
+    "JIOFIN", "JKCEMENT", "JSWENERGY", "JSWSTEEL", "JUBLFOOD", "KALYANKJIL", "KAYNES", "KEI",
+    "KFINTECH", "KOTAKBANK", "KPITTECH", "LALPATHLAB", "LAURUSLABS", "LICHSGFIN", "LICI", "LODHA",
+    "LT", "LTF", "LTTS", "LUPIN", "M&M", "M&MFIN", "MANAPPURAM", "MANKIND",
+    "MARICO", "MARUTI", "MAXHEALTH", "MAZDOCK", "MCX", "MFSL", "MGL", "MOTHERSON",
+    "MPHASIS", "MUTHOOTFIN", "NATIONALUM", "NAUKRI", "NAVINFLUOR", "NBCC", "NCC", "NESTLEIND",
+    "NHPC", "NMDC", "NTPC", "NYKAA", "OBEROIRLTY", "OFSS", "OIL", "ONGC",
+    "PAGEIND", "PATANJALI", "PAYTM", "PERSISTENT", "PETRONET", "PFC", "PGEL", "PHOENIXLTD",
+    "PIDILITIND", "PIIND", "PNB", "PNBHOUSING", "POLICYBZR", "POLYCAB", "POWERGRID", "PREMIERENE",
+    "PRESTIGE", "RADICO", "RBLBANK", "RECLTD", "RELIANCE", "RVNL", "SAIL", "SBICARD",
+    "SBILIFE", "SBIN", "SHREECEM", "SHRIRAMFIN", "SIEMENS", "SJVN", "SOLARINDS", "SONACOMS",
+    "SRF", "SUNPHARMA", "SUPREMEIND", "SUZLON", "SWIGGY", "SYNGENE", "TATACHEM", "TATACOMM",
+    "TATACONSUM", "TATAELXSI", "TATAPOWER", "TATASTEEL", "TCS", "TECHM", "THERMAX", "TIINDIA",
+    "TITAN", "TORNTPHARM", "TORNTPOWER", "TRENT", "TVSMOTOR", "UBL", "ULTRACEMCO", "UNIONBANK",
+    "UNITDSPR", "UNOMINDA", "UPL", "VBL", "VEDL", "VOLTAS", "WAAREEENER", "WIPRO",
+    "YESBANK", "ZYDUSLIFE",
+]))
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -118,7 +133,6 @@ def evaluate_stock(symbol: str) -> dict | None:
         avg_vol20 = vol.rolling(20).mean()
 
         if use_morning_gap_filter:
-            # Evaluate setup on yesterday's confirmed EOD close, then filter on today's live open
             setup_idx = -2
             prev_idx = -3
             high_10 = float(high.iloc[-12:-2].max())
@@ -126,7 +140,6 @@ def evaluate_stock(symbol: str) -> dict | None:
             entry_price = float(close.iloc[-1])
             today_open = float(open_p.iloc[-1])
         else:
-            # EOD / After-hours mode
             setup_idx = -1
             prev_idx = -2
             high_10 = float(high.iloc[-11:-1].max())
@@ -149,25 +162,33 @@ def evaluate_stock(symbol: str) -> dict | None:
         pct_chg = ((setup_close - setup_prev_close) / setup_prev_close) * 100.0
         vol_ratio = setup_vol / setup_avg_vol
 
-        # Core Mohit Positional PUT Rules (Resistance Base Rejection on confirmed EOD)
+        # Core PUT Setup Rules: Resistance Base (<= 11.5% range) + Above 20 EMA + RSI 52-70
         if not (
             setup_close > setup_ema20
             and 52.0 <= setup_rsi <= 70.0
-            and range_pct <= 10.0
+            and range_pct <= 11.5
             and setup_close <= high_10
         ):
             return None
 
-        # Levels from confirmed resistance base & 20 EMA
+        # High-Conviction Trigger Filter (skip weak/flat duds like -0.09% & <1.0x vol)
+        is_red_rejection = (setup_close < setup_open) and (pct_chg <= -0.30) and (vol_ratio >= 1.0)
+        is_overextended_spike = (pct_chg >= 2.5) and (vol_ratio >= 1.5)
+        if not (is_red_rejection or is_overextended_spike):
+            return None
+
+        # Resistance SL & 20 EMA Target
         sl_price = round(high_10 * 1.005, 2)
         target_price = round(setup_ema20, 2)
 
-        # Morning Gap-Up / Gap-Down Auto-Reject
+        # Morning Live Filter: must confirm downside momentum (below yesterday's close) & valid R:R
         if use_morning_gap_filter:
             if today_open >= sl_price or entry_price >= sl_price:
                 return None  # Gap-up broke resistance SL
             if entry_price <= target_price:
-                return None  # Gap-down already hit 20 EMA target
+                return None  # Already hit 20 EMA target
+            if entry_price >= setup_close:
+                return None  # No morning weakness / sellers inactive
 
         risk = sl_price - entry_price
         reward = entry_price - target_price
@@ -175,48 +196,51 @@ def evaluate_stock(symbol: str) -> dict | None:
             return None
 
         rr_ratio = reward / risk
-        if rr_ratio < 1.2:
-            return None  # Skip poor R:R setups
+        min_rr = 1.0 if use_morning_gap_filter else 1.2
+        if rr_ratio < min_rr:
+            return None
 
         dist_to_ema_pct = ((entry_price - target_price) / entry_price) * 100.0
-
-        # Estimated Option Premium Move (~0.55 Delta for ATM / 1-2 ITM PUT)
         opt_sl_move = round(risk * 0.55, 2)
         opt_tgt_move = round(reward * 0.55, 2)
 
-        # Conviction Score (0-100) to automatically pick the BEST trade
+        # Conviction Score (0-100)
         score = 0
-        # 1. Red rejection candle (max 30 pts)
-        if setup_close < setup_open and pct_chg < 0:
-            score += 30
-        elif pct_chg < 0 or setup_close < setup_open:
-            score += 15
+        # 1. Trigger strength (max 30 pts)
+        if is_red_rejection:
+            score += 30 if pct_chg <= -0.60 else 22
+        elif is_overextended_spike:
+            score += 24  # Mean-reversion pullback candidate
 
-        # 2. Selling volume expansion (max 25 pts)
-        if vol_ratio >= 1.5:
+        # 2. Volume expansion (max 25 pts)
+        if vol_ratio >= 1.8:
             score += 25
-        elif vol_ratio >= 1.2:
+        elif vol_ratio >= 1.3:
             score += 18
-        elif vol_ratio >= 0.9:
-            score += 10
+        elif vol_ratio >= 1.0:
+            score += 12
 
-        # 3. Mean-reversion room & Risk:Reward (max 25 pts)
+        # 3. Mean-reversion room & R:R (max 25 pts)
         if rr_ratio >= 1.8 and dist_to_ema_pct >= 2.0:
             score += 25
         elif rr_ratio >= 1.2 and dist_to_ema_pct >= 1.5:
-            score += 16
+            score += 17
         elif dist_to_ema_pct >= 1.0:
-            score += 8
+            score += 10
 
         # 4. Tightness of 10-day ceiling box (max 20 pts)
-        if range_pct <= 5.0:
+        if range_pct <= 5.5:
             score += 20
-        elif range_pct <= 7.5:
+        elif range_pct <= 8.5:
             score += 14
         else:
             score += 8
 
+        if score < 60:
+            return None
+
         gap_pct = round(((entry_price - setup_close) / setup_close) * 100.0, 2) if use_morning_gap_filter else 0.0
+        setup_type = "Red Rejection" if is_red_rejection else "Spike Reversal"
 
         return {
             "symbol": symbol,
@@ -224,6 +248,7 @@ def evaluate_stock(symbol: str) -> dict | None:
             "pct_chg": round(pct_chg, 2),
             "gap_pct": gap_pct,
             "morning_mode": use_morning_gap_filter,
+            "setup_type": setup_type,
             "rsi": round(setup_rsi, 1),
             "vol_ratio": round(vol_ratio, 2),
             "range_pct": round(range_pct, 1),
@@ -272,7 +297,7 @@ def main() -> None:
     if not matches:
         msg = (
             "📊 *Mohit Positional Setup (PUT Scan)*\n\n"
-            "Aaj koi high-conviction PUT Resistance Base Rejection setup pass nahi hua (Gap/R:R/Earnings filter ke baad). No trade day!"
+            "Aaj koi high-conviction PUT setup (Score ≥ 60) pass nahi hua. No trade day — capital safe rakho!"
         )
         if skipped_earnings:
             msg += f"\n\n🚫 *Skipped (Upcoming Earnings):* {', '.join(skipped_earnings[:5])}"
@@ -285,9 +310,9 @@ def main() -> None:
 
     for idx, m in enumerate(top_picks, 1):
         badge = "🥇 BEST PICK" if idx == 1 else "🥈 RUNNER-UP"
-        gap_info = f" | Morning Move: {m['gap_pct']:+}%" if m["morning_mode"] else f" ({m['pct_chg']:+}%)"
+        gap_info = f" | Morning: {m['gap_pct']:+}%" if m["morning_mode"] else f" ({m['pct_chg']:+}%)"
         lines.append(
-            f"{badge}: *{m['symbol']} {expiry_month} {m['put_strike']} PE*\n"
+            f"{badge}: *{m['symbol']} {expiry_month} {m['put_strike']} PE* ({m['setup_type']})\n"
             f"• Spot Entry: ₹{m['close']}{gap_info}\n"
             f"• Stop-Loss (Resistance): ₹{m['sl']}\n"
             f"• Target (20 EMA): ₹{m['target']}\n"
@@ -311,3 +336,4 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+    
