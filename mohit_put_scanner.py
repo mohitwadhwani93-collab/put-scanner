@@ -1,8 +1,8 @@
 import calendar
 from datetime import datetime, timedelta, timezone
 import os
-import requests
 import pandas as pd
+import requests
 import yfinance as yf
 
 # Full liquid NSE F&O universe (226 symbols)
@@ -41,12 +41,30 @@ FNO_SYMBOLS = sorted(set([
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
-def get_expiry_month(min_dte: int = 15) -> str:
+def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if isinstance(df.columns, pd.MultiIndex):
+        df = df.copy()
+        df.columns = df.columns.get_level_values(0)
+    return df.dropna(subset=["Open", "High", "Low", "Close"])
+
+
+def to_ist_index(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert(IST)
+    else:
+        df.index = df.index.tz_convert(IST)
+    return df
+
+
+def get_expiry_month(min_dte: int = 5) -> str:
     today = datetime.now(IST).date()
     year, month = today.year, today.month
     last_day = calendar.monthrange(year, month)[1]
     expiry = datetime(year, month, last_day).date()
-    while expiry.weekday() != 1:  # Tuesday (NSE monthly F&O expiry)
+    while expiry.weekday() != 1:
         expiry -= timedelta(days=1)
     if (expiry - today).days >= min_dte:
         return expiry.strftime("%b").upper()
@@ -55,7 +73,7 @@ def get_expiry_month(min_dte: int = 15) -> str:
     return datetime(next_year, next_month, 1).strftime("%b").upper()
 
 
-def has_upcoming_earnings(symbol: str, days_ahead: int = 14) -> bool:
+def has_upcoming_earnings(symbol: str, days_ahead: int = 3) -> bool:
     try:
         cal = yf.Ticker(f"{symbol}.NS").calendar
         if not cal or not isinstance(cal, dict):
@@ -77,15 +95,7 @@ def has_upcoming_earnings(symbol: str, days_ahead: int = 14) -> bool:
         return False
 
 
-def compute_rsi(series: pd.Series, period: int = 14) -> pd.Series:
-    delta = series.diff()
-    gain = delta.clip(lower=0).ewm(alpha=1 / period, adjust=False).mean()
-    loss = (-delta.clip(upper=0)).ewm(alpha=1 / period, adjust=False).mean()
-    rs = gain / loss.replace(0, float("nan"))
-    return 100 - (100 / (1 + rs))
-
-
-def suggest_put_strike(price: float) -> int:
+def suggest_atm_strike(price: float) -> int:
     if price < 100:
         step = 2.5
     elif price < 300:
@@ -98,186 +108,113 @@ def suggest_put_strike(price: float) -> int:
         step = 50
     else:
         step = 100
-    return int(round((price + step * 0.25) / step) * step)
+    return int(round(price / step) * step)
 
 
-def evaluate_stock(symbol: str) -> tuple[str, dict | str | None]:
+def get_nifty_regime(target_date) -> tuple[str, str]:
     try:
-        df = yf.download(f"{symbol}.NS", period="6mo", interval="1d", progress=False, auto_adjust=True)
-        if df.empty or len(df) < 35:
+        df = normalize_df(yf.download("^NSEI", period="3mo", interval="1d", progress=False, auto_adjust=True))
+        df = df[[d.date() < target_date for d in df.index]]
+        if len(df) < 25:
+            return "SIDEWAYS", "NIFTY data insufficient"
+        ema20 = df["Close"].ewm(span=20, adjust=False).mean()
+        last_close = float(df["Close"].iloc[-1])
+        last_ema20 = float(ema20.iloc[-1])
+        diff_pct = ((last_close - last_ema20) / last_ema20) * 100.0
+        detail = f"NIFTY ₹{last_close:,.0f} vs 20EMA ₹{last_ema20:,.0f} ({diff_pct:+.2f}%)"
+        if diff_pct > 0.50:
+            return "BULL", detail
+        if diff_pct < -0.50:
+            return "BEAR", detail
+        return "SIDEWAYS", detail
+    except Exception:
+        return "SIDEWAYS", "NIFTY check failed"
+
+
+def evaluate_trap(symbol: str, target_date) -> tuple[str, dict | None]:
+    try:
+        ticker = f"{symbol}.NS"
+        ddf = normalize_df(yf.download(ticker, period="1mo", interval="1d", progress=False, auto_adjust=True))
+        idf = normalize_df(yf.download(ticker, period="20d", interval="15m", progress=False, auto_adjust=True))
+        if ddf.empty or idf.empty or len(ddf) < 3:
             return "error", None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
 
-        now_ist = datetime.now(IST)
-        today_date = now_ist.date()
-        last_bar_date = df.index[-1].date()
+        prev_daily = ddf[[d.date() < target_date for d in ddf.index]]
+        if prev_daily.empty:
+            return "error", None
+        prev_h = float(prev_daily.iloc[-1]["High"])
+        prev_l = float(prev_daily.iloc[-1]["Low"])
 
-        in_market_hours = (
-            (now_ist.hour == 9 and now_ist.minute >= 15)
-            or (10 <= now_ist.hour < 15)
-            or (now_ist.hour == 15 and now_ist.minute < 25)
-        )
-        use_morning_gap_filter = in_market_hours and (last_bar_date == today_date)
+        idf = to_ist_index(idf)
+        today_bars = idf[[d.date() == target_date for d in idf.index]]
+        if today_bars.empty:
+            return "error", None
 
-        close = df["Close"]
-        high = df["High"]
-        low = df["Low"]
-        open_p = df["Open"]
-        vol = df["Volume"]
-
-        ema20 = close.ewm(span=20, adjust=False).mean()
-        rsi14 = compute_rsi(close, 14)
-        avg_vol20 = vol.rolling(20).mean()
-
-        if use_morning_gap_filter:
-            setup_idx = -2
-            prev_idx = -3
-            high_10 = float(high.iloc[-12:-2].max())
-            low_10 = float(low.iloc[-12:-2].min())
-            entry_price = float(close.iloc[-1])
-            today_open = float(open_p.iloc[-1])
-            today_high = float(high.iloc[-1])
-        else:
-            setup_idx = -1
-            prev_idx = -2
-            high_10 = float(high.iloc[-11:-1].max())
-            low_10 = float(low.iloc[-11:-1].min())
-            entry_price = float(close.iloc[-1])
-            today_open = float(open_p.iloc[-1])
-            today_high = float(high.iloc[-1])
-
-        setup_close = float(close.iloc[setup_idx])
-        setup_prev_close = float(close.iloc[prev_idx])
-        setup_open = float(open_p.iloc[setup_idx])
-        setup_high = float(high.iloc[setup_idx])
-        setup_low = float(low.iloc[setup_idx])
-        setup_vol = float(vol.iloc[setup_idx])
-        setup_ema20 = float(ema20.iloc[setup_idx])
-        setup_rsi = float(rsi14.iloc[setup_idx])
-        setup_avg_vol = float(avg_vol20.iloc[setup_idx])
-
-        candle_range = setup_high - setup_low
-        if low_10 <= 0 or setup_avg_vol <= 0 or candle_range <= 0:
+        fb = today_bars.iloc[0]
+        if fb.name.hour != 9 or fb.name.minute != 15:
             return "skip", None
 
-        range_pct = ((high_10 - low_10) / low_10) * 100.0
-        pct_chg = ((setup_close - setup_prev_close) / setup_prev_close) * 100.0
-        vol_ratio = setup_vol / setup_avg_vol
-
-        upper_wick = setup_high - max(setup_open, setup_close)
-        upper_wick_pct = (upper_wick / candle_range) * 100.0
-        clv = (setup_close - setup_low) / candle_range
-
-        if not (
-            setup_close > setup_ema20
-            and 52.0 <= setup_rsi <= 70.0
-            and range_pct <= 11.5
-            and setup_close <= high_10
-        ):
+        o, h, l, c, v = float(fb["Open"]), float(fb["High"]), float(fb["Low"]), float(fb["Close"]), float(fb["Volume"])
+        br = h - l
+        if br <= 0 or c <= 0:
             return "skip", None
 
-        is_red_rejection = (
-            (setup_close < setup_open)
-            and (pct_chg <= -0.30)
-            and (vol_ratio >= 1.0)
-            and (clv <= 0.50 or upper_wick_pct >= 30.0)
-        )
-        is_wick_rejection = (
-            (upper_wick_pct >= 40.0)
-            and (clv <= 0.45)
-            and (vol_ratio >= 1.2)
-        )
-        if not (is_red_rejection or is_wick_rejection):
+        prior_fb_vols = []
+        for d, grp in idf.groupby(idf.index.date):
+            if d >= target_date or grp.empty:
+                continue
+            g0 = grp.iloc[0]
+            if g0.name.hour == 9 and g0.name.minute == 15:
+                prior_fb_vols.append(float(g0["Volume"]))
+        avg_fb_vol = (sum(prior_fb_vols[-10:]) / len(prior_fb_vols[-10:])) if len(prior_fb_vols) >= 3 else 0.0
+        rvol = (v / avg_fb_vol) if avg_fb_vol > 0 else 0.0
+
+        body_pct = (abs(c - o) / br) * 100.0
+        side = None
+        wick_pct = 0.0
+        sl = risk = level_swept = 0.0
+
+        if l < prev_l and c > prev_l and c > o:
+            side = "CE"
+            wick_pct = ((min(o, c) - l) / br) * 100.0
+            sl = l
+            risk = c - l
+            level_swept = prev_l
+        elif h > prev_h and c < prev_h and c < o:
+            side = "PE"
+            wick_pct = ((h - max(o, c)) / br) * 100.0
+            sl = h
+            risk = h - c
+            level_swept = prev_h
+
+        if not side:
             return "skip", None
 
-        resistance_ceiling = max(high_10, setup_high)
-        sl_price = round(resistance_ceiling * 1.005, 2)
-        target_ema = round(setup_ema20, 2)
-
-        if use_morning_gap_filter:
-            if today_high >= sl_price or today_open >= sl_price or entry_price >= sl_price:
-                return "rejected", f"{symbol} (SL {sl_price} hit intraday)"
-            if entry_price <= target_ema:
-                return "rejected", f"{symbol} (already hit 20 EMA)"
-            if entry_price > setup_close * 1.001:
-                return "rejected", f"{symbol} (+{((entry_price - setup_close) / setup_close) * 100:.2f}% above close)"
-
-        risk = sl_price - entry_price
-        reward = entry_price - target_ema
-        if risk <= 0 or reward <= 0:
-            if use_morning_gap_filter:
-                return "rejected", f"{symbol} (invalid R:R)"
+        risk_pct = (risk / c) * 100.0
+        if not (0.25 <= risk_pct <= 2.50):
             return "skip", None
 
-        rr_ratio = reward / risk
-        min_rr = 1.0 if use_morning_gap_filter else 1.2
-        if rr_ratio < min_rr:
-            if use_morning_gap_filter:
-                return "rejected", f"{symbol} (R:R 1:{rr_ratio:.2f} < 1:1.0)"
-            return "skip", None
-
-        dist_to_ema_pct = ((entry_price - target_ema) / entry_price) * 100.0
-        t1_price = round(entry_price - 1.5 * risk, 2)
-        opt_sl_move = round(risk * 0.55, 2)
-        opt_t1_move = round((1.5 * risk) * 0.55, 2)
-        opt_tgt_move = round(reward * 0.55, 2)
-
-        score = 0
-        if is_red_rejection:
-            score += 30 if (pct_chg <= -0.55 and clv <= 0.40) else 22
-        else:
-            score += 24
-
-        if vol_ratio >= 1.8:
-            score += 25
-        elif vol_ratio >= 1.3:
-            score += 18
-        elif vol_ratio >= 1.0:
-            score += 12
-
-        if rr_ratio >= 1.8 and dist_to_ema_pct >= 2.0:
-            score += 25
-        elif rr_ratio >= 1.2 and dist_to_ema_pct >= 1.5:
-            score += 17
-        elif dist_to_ema_pct >= 1.0:
-            score += 10
-
-        if range_pct <= 5.5:
-            score += 20
-        elif range_pct <= 8.5:
-            score += 14
-        else:
-            score += 8
-
-        if score < 60:
-            if use_morning_gap_filter:
-                return "rejected", f"{symbol} (Score {score} < 60)"
-            return "skip", None
-
-        gap_pct = round(((entry_price - setup_close) / setup_close) * 100.0, 2) if use_morning_gap_filter else 0.0
-        setup_type = "Red Rejection" if is_red_rejection else "Wick Rejection"
+        score = int(min(100, wick_pct + (rvol * 15) + body_pct * 0.3))
+        t1 = (c + 1.5 * risk) if side == "CE" else (c - 1.5 * risk)
+        t2 = (c + 2.5 * risk) if side == "CE" else (c - 2.5 * risk)
 
         return "ok", {
             "symbol": symbol,
-            "close": round(entry_price, 2),
-            "pct_chg": round(pct_chg, 2),
-            "gap_pct": gap_pct,
-            "morning_mode": use_morning_gap_filter,
-            "setup_type": setup_type,
-            "wick_pct": round(upper_wick_pct, 0),
-            "rsi": round(setup_rsi, 1),
-            "vol_ratio": round(vol_ratio, 2),
-            "range_pct": round(range_pct, 1),
-            "sl": sl_price,
-            "t1": t1_price,
-            "target": target_ema,
-            "opt_sl_move": opt_sl_move,
-            "opt_t1_move": opt_t1_move,
-            "opt_tgt_move": opt_tgt_move,
-            "rr": round(rr_ratio, 2),
-            "put_strike": suggest_put_strike(entry_price),
+            "side": side,
+            "entry": round(c, 2),
+            "sl": round(sl, 2),
+            "t1": round(t1, 2),
+            "t2": round(t2, 2),
+            "level": round(level_swept, 2),
+            "risk_pct": round(risk_pct, 2),
+            "wick_pct": round(wick_pct, 0),
+            "rvol": round(rvol, 2),
             "score": score,
+            "strike": suggest_atm_strike(c),
+            "opt_sl": round(risk * 0.55, 2),
+            "opt_t1": round(1.5 * risk * 0.55, 2),
+            "opt_t2": round(2.5 * risk * 0.55, 2),
+            "live_ltp": round(float(today_bars.iloc[-1]["Close"]), 2),
         }
     except Exception:
         return "error", None
@@ -295,81 +232,98 @@ def send_telegram(message: str) -> None:
 
 
 def main() -> None:
+    now_ist = datetime.now(IST)
+    target_date = now_ist.date()
+
+    probe = normalize_df(yf.download("^NSEI", period="10d", interval="15m", progress=False, auto_adjust=True))
+    if not probe.empty:
+        probe = to_ist_index(probe)
+        latest_session = max(d.date() for d in probe.index)
+        if target_date not in set(d.date() for d in probe.index):
+            target_date = latest_session
+
+    regime, regime_detail = get_nifty_regime(target_date)
     expiry_month = get_expiry_month()
-    raw_matches = []
-    rejected_notes = []
-    ok_count = 0
-    err_count = 0
+
+    ce_traps = []
+    pe_traps = []
+    ok_cnt = err_cnt = 0
 
     for sym in FNO_SYMBOLS:
-        status, payload = evaluate_stock(sym)
-        if status == "ok" and isinstance(payload, dict):
-            ok_count += 1
-            raw_matches.append(payload)
-        elif status == "rejected" and isinstance(payload, str):
-            ok_count += 1
-            rejected_notes.append(payload)
-        elif status == "skip":
-            ok_count += 1
+        st, payload = evaluate_trap(sym, target_date)
+        if st == "ok" and isinstance(payload, dict):
+            ok_cnt += 1
+            if payload["side"] == "CE":
+                ce_traps.append(payload)
+            else:
+                pe_traps.append(payload)
+        elif st == "skip":
+            ok_cnt += 1
         else:
-            err_count += 1
+            err_cnt += 1
 
-    raw_matches.sort(key=lambda x: (x["score"], x["rr"]), reverse=True)
+    ce_traps.sort(key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
+    pe_traps.sort(key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
 
-    matches = []
-    skipped_earnings = []
-    for m in raw_matches:
-        if has_upcoming_earnings(m["symbol"], days_ahead=14):
-            skipped_earnings.append(m["symbol"])
-        else:
-            matches.append(m)
+    ce_clean = [t for t in ce_traps if not has_upcoming_earnings(t["symbol"], days_ahead=3)]
+    pe_clean = [t for t in pe_traps if not has_upcoming_earnings(t["symbol"], days_ahead=3)]
 
-    health_line = f"🔎 *Scanned:* {ok_count}/{len(FNO_SYMBOLS)} OK"
-    if err_count > 0:
-        health_line += f" ({err_count} failed)"
+    d_label = target_date.strftime("%d %b %Y")
+    health = f"🔎 *Scanned:* {ok_cnt}/{len(FNO_SYMBOLS)} OK" + (f" ({err_cnt} failed)" if err_cnt else "")
+    reg_badge = "🟢 BULL" if regime == "BULL" else ("🔴 BEAR" if regime == "BEAR" else "⚪ SIDEWAYS")
 
-    if not matches:
+    if regime == "SIDEWAYS":
         lines = [
-            "📊 *Mohit Positional Setup v4 (PUT Scan)*\n",
-            "Aaj koi high-conviction PUT setup (Score ≥ 60) pass nahi hua. No trade day — capital safe rakho!\n",
-            health_line,
+            f"🎯 *Mohit v7 Regime Trap ({d_label})*",
+            f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n",
+            "🛡️ *Aaj NO REAL TRADE* (Sideways chop se bachao — 2Y data: -48.76R saved!)\n",
         ]
-        if rejected_notes:
-            lines.append("⛔ *Filtered Out:* " + "; ".join(rejected_notes[:6]))
-        if skipped_earnings:
-            lines.append("🚫 *Skipped (Earnings <14d):* " + ", ".join(skipped_earnings[:5]))
+        all_clean = sorted(ce_clean + pe_clean, key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
+        if all_clean:
+            w = all_clean[0]
+            lines.append(
+                f"👀 *Paper / Watchlist Only:* {w['symbol']} {expiry_month} {w['strike']} {w['side']}\n"
+                f"• Level Swept: ₹{w['level']} | 9:30 Entry: ₹{w['entry']} | SL: ₹{w['sl']}\n"
+                f"• T1: ₹{w['t1']} | T2: ₹{w['t2']} | Score: {w['score']}/100"
+            )
+        lines.append(f"\n{health}")
         send_telegram("\n".join(lines))
         return
 
-    top_picks = matches[:2]
-    mode_tag = "Morning Gap-Checked" if top_picks[0]["morning_mode"] else "EOD Scan"
-    lines = [f"🎯 *Mohit Positional Setup v4 — Best PUT Trades ({mode_tag})*\n"]
+    pool = ce_clean if regime == "BULL" else pe_clean
+    side_name = "CE PDL Sweep" if regime == "BULL" else "PE PDH Sweep"
 
-    for idx, m in enumerate(top_picks, 1):
-        badge = "🥇 BEST PICK" if idx == 1 else "🥈 RUNNER-UP"
-        gap_info = f" | Live vs Prev Close: {m['gap_pct']:+}%" if m["morning_mode"] else f" ({m['pct_chg']:+}%)"
-        lines.append(
-            f"{badge}: *{m['symbol']} {expiry_month} {m['put_strike']} PE* ({m['setup_type']}, {int(m['wick_pct'])}% wick)\n"
-            f"• Spot Entry: ₹{m['close']}{gap_info}\n"
-            f"• Stop-Loss (Resistance): ₹{m['sl']}\n"
-            f"• T1 (Fixed 1.5R): ₹{m['t1']} | T2 (Live 20 EMA): ₹{m['target']}\n"
-            f"• Est. Option (~0.55Δ): SL -₹{m['opt_sl_move']} | T1 +₹{m['opt_t1_move']} | T2 +₹{m['opt_tgt_move']}\n"
-            f"• R:R = 1:{m['rr']} | Vol: {m['vol_ratio']}x | RSI: {m['rsi']} | Score: {m['score']}/100\n"
+    if not pool:
+        send_telegram(
+            f"🎯 *Mohit v7 Regime Trap ({d_label})*\n"
+            f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n\n"
+            f"Aaj koi clean *{side_name}* trap nahi mila (`No Trade`).\n\n{health}"
         )
+        return
 
-    if len(matches) > 2:
-        others = ", ".join(f"{m['symbol']} ({m['score']})" for m in matches[2:6])
-        lines.append(f"📋 *Other Matches ({len(matches)-2}):* {others}")
+    best = pool[0]
+    swept_label = "PDL" if best["side"] == "CE" else "PDH"
+    reclaim_label = "Green Reclaim" if best["side"] == "CE" else "Red Reclaim"
+    sl_label = "15m Low" if best["side"] == "CE" else "15m High"
 
-    if rejected_notes:
-        lines.append("⛔ *Filtered Out:* " + "; ".join(rejected_notes[:5]))
+    lines = [
+        f"🎯 *Mohit v7 — BEST TRADE ({d_label})*",
+        f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n",
+        f"🥇 *{best['symbol']} {expiry_month} {best['strike']} {best['side']}* ({side_name})",
+        f"• Swept {swept_label}: ₹{best['level']} → 15m {reclaim_label}",
+        f"• Entry (9:30 Close): ₹{best['entry']} _(LTP now: ₹{best['live_ltp']})_",
+        f"• Stop-Loss ({sl_label}): ₹{best['sl']} ({best['risk_pct']}% risk)",
+        f"• T1 (1.5R): ₹{best['t1']} | *T2 (2.5R Main): ₹{best['t2']}*",
+        f"• Est. Option (~0.55Δ): SL -₹{best['opt_sl']} | T1 +₹{best['opt_t1']} | T2 +₹{best['opt_t2']}",
+        f"• Wick: {int(best['wick_pct'])}% | RVol: {best['rvol']}x | Score: {best['score']}/100\n",
+    ]
 
-    if skipped_earnings:
-        lines.append("🚫 *Auto-Skipped (Earnings <14d):* " + ", ".join(skipped_earnings[:5]))
+    if len(pool) > 1:
+        others = ", ".join(f"{t['symbol']} ({t['score']})" for t in pool[1:4])
+        lines.append(f"📋 *Next {best['side']} Traps:* {others}")
 
-    lines.append(f"\n{health_line}")
-    lines.append("⚠️ *Check:* Broker option chain par exact strike, tight Bid-Ask & max 1–2% risk.")
-
+    lines.append(f"\n{health}")
+    lines.append("⚠️ *Rules:* Live candle confirm, max 1% risk (1 lot), hard exit by *3:15 PM IST*.")
     send_telegram("\n".join(lines))
 
 
