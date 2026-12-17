@@ -1,4 +1,3 @@
-from datetime import timedelta, timezone
 import os
 import pandas as pd
 import requests
@@ -37,8 +36,6 @@ FNO_SYMBOLS = sorted(set([
     "YESBANK", "ZYDUSLIFE",
 ]))
 
-IST = timezone(timedelta(hours=5, minutes=30))
-
 
 def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     if df is None or df.empty:
@@ -49,112 +46,64 @@ def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
     return df.dropna(subset=["Open", "High", "Low", "Close"])
 
 
-def to_ist_index(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC").tz_convert(IST)
-    else:
-        df.index = df.index.tz_convert(IST)
-    return df
-
-
-def sim_trap(side: str, entry: float, sl: float, risk: float, day_bars: pd.DataFrame) -> tuple[float, float, float, str]:
-    t15 = entry + 1.5 * risk if side == "CE" else entry - 1.5 * risk
-    t25 = entry + 2.5 * risk if side == "CE" else entry - 2.5 * risk
-    follow = day_bars.iloc[1:]
-    follow = follow[(follow.index.hour < 15) | ((follow.index.hour == 15) & (follow.index.minute <= 0))]
-    if follow.empty:
-        return 0.0, 0.0, 0.0, "SKIP"
-
-    d15 = d25 = dtr = False
-    r15 = r25 = rtr = 0.0
-    be_active = False
-
-    for _, row in follow.iterrows():
-        hi, lo = float(row["High"]), float(row["Low"])
-        sl_hit = (lo <= sl) if side == "CE" else (hi >= sl)
-        be_hit = (lo <= entry) if side == "CE" else (hi >= entry)
-        t15_hit = (hi >= t15) if side == "CE" else (lo <= t15)
-        t25_hit = (hi >= t25) if side == "CE" else (lo <= t25)
-
-        if not d15:
-            if sl_hit:
-                r15, d15 = -1.0, True
-            elif t15_hit:
-                r15, d15 = 1.5, True
-
-        if not d25:
-            if sl_hit:
-                r25, d25 = -1.0, True
-            elif t25_hit:
-                r25, d25 = 2.5, True
-
-        if not dtr:
-            if not be_active:
-                if sl_hit:
-                    rtr, dtr = -1.0, True
-                elif t25_hit:
-                    rtr, dtr = 2.5, True
-                elif t15_hit:
-                    be_active = True
+def build_nifty_regimes() -> dict:
+    out = {}
+    try:
+        df = normalize_df(yf.download("^NSEI", period="2y", interval="1d", progress=False, auto_adjust=True))
+        if df.empty:
+            return out
+        df = df.copy()
+        df["ym"] = [(d.year, d.month) for d in df.index]
+        for ym, grp in df.groupby("ym"):
+            first_o = float(grp.iloc[0]["Open"])
+            last_c = float(grp.iloc[-1]["Close"])
+            if first_o <= 0:
+                continue
+            ret = ((last_c - first_o) / first_o) * 100.0
+            if ret >= 1.5:
+                out[ym] = "BULL"
+            elif ret <= -1.5:
+                out[ym] = "BEAR"
             else:
-                if be_hit:
-                    rtr, dtr = 0.0, True
-                elif t25_hit:
-                    rtr, dtr = 2.5, True
-
-        if d15 and d25 and dtr:
-            break
-
-    last_close = float(follow.iloc[-1]["Close"])
-    eod_r = ((last_close - entry) / risk) if side == "CE" else ((entry - last_close) / risk)
-    if not d15:
-        r15 = round(eod_r, 2)
-    if not d25:
-        r25 = round(eod_r, 2)
-    if not dtr:
-        rtr = round(eod_r, 2)
-    return r15, r25, rtr, "OK"
+                out[ym] = "SIDEWAYS"
+    except Exception:
+        pass
+    return out
 
 
-def max_losing_streak(r_values: list[float]) -> int:
-    best = cur = 0
-    for r in r_values:
-        if r < 0:
-            cur += 1
-            best = max(best, cur)
+def sim_daily_trap(side: str, entry: float, sl: float, risk: float, df: pd.DataFrame, start_idx: int, max_hold: int = 5) -> float:
+    tgt = entry + 2.5 * risk if side == "CE" else entry - 2.5 * risk
+    end_idx = min(start_idx + max_hold, len(df))
+    for j in range(start_idx, end_idx):
+        hi = float(df.iloc[j]["High"])
+        lo = float(df.iloc[j]["Low"])
+        if side == "CE":
+            if lo <= sl:
+                return -1.0
+            if hi >= tgt:
+                return 2.5
         else:
-            cur = 0
-    return best
+            if hi >= sl:
+                return -1.0
+            if lo <= tgt:
+                return 2.5
+    last_c = float(df.iloc[end_idx - 1]["Close"])
+    return round(((last_c - entry) / risk) if side == "CE" else ((entry - last_c) / risk), 2)
 
 
-def summarize(picks: list[dict], key: str = "r25") -> dict:
-    n = len(picks)
+def stats_line(label: str, trades: list[dict]) -> str:
+    n = len(trades)
     if n == 0:
-        return {"n": 0, "wr": 0.0, "net": 0.0, "avg": 0.0, "pf": 0.0, "streak": 0}
-    vals = [t[key] for t in picks]
+        return f"• {label}: 0T"
+    vals = [t["r"] for t in trades]
     wins = sum(1 for r in vals if r > 0)
+    net = round(sum(vals), 2)
+    avg = round(net / n, 2)
+    wr = round((wins / n) * 100, 1)
     gw = sum(r for r in vals if r > 0)
     gl = abs(sum(r for r in vals if r < 0))
-    return {
-        "n": n,
-        "wr": round((wins / n) * 100, 1),
-        "net": round(sum(vals), 2),
-        "avg": round(sum(vals) / n, 2),
-        "pf": round(gw / gl, 2) if gl > 0 else 99.0,
-        "streak": max_losing_streak(vals),
-    }
-
-
-def pick_top1(all_by_date: dict, predicate) -> list[dict]:
-    picks = []
-    for d in sorted(all_by_date.keys()):
-        cands = [t for t in all_by_date[d] if predicate(t)]
-        if not cands:
-            continue
-        cands.sort(key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
-        picks.append(cands[0])
-    return picks
+    pf = round(gw / gl, 2) if gl > 0 else 99.0
+    return f"• *{label}:* {n}T | WR {wr}% | Net *{net:+}R* (Avg {avg:+}R) | PF {pf}"
 
 
 def send_telegram(message: str) -> None:
@@ -169,124 +118,94 @@ def send_telegram(message: str) -> None:
 
 
 def main() -> None:
-    by_date: dict = {}
-    all_dates = set()
+    regimes = build_nifty_regimes()
+    ce_by_date: dict = {}
+    pe_by_date: dict = {}
     ok_cnt = err_cnt = 0
 
     for sym in FNO_SYMBOLS:
-        ticker = f"{sym}.NS"
         try:
-            ddf = normalize_df(yf.download(ticker, period="3mo", interval="1d", progress=False, auto_adjust=True))
-            idf = normalize_df(yf.download(ticker, period="60d", interval="15m", progress=False, auto_adjust=True))
-            if ddf.empty or idf.empty:
+            df = normalize_df(yf.download(f"{sym}.NS", period="2y", interval="1d", progress=False, auto_adjust=True))
+            if df.empty or len(df) < 30:
                 err_cnt += 1
                 continue
 
-            daily_dates = [d.date() for d in ddf.index]
-            prev_hl = {}
-            for i in range(1, len(daily_dates)):
-                prev_hl[daily_dates[i]] = (float(ddf.iloc[i - 1]["High"]), float(ddf.iloc[i - 1]["Low"]))
-
-            idf = to_ist_index(idf)
-            fb_vols = []
-
-            for d, grp in idf.groupby(idf.index.date):
-                if len(grp) < 3:
-                    continue
-                fb = grp.iloc[0]
-                if fb.name.hour != 9 or fb.name.minute != 15:
-                    continue
-                o, h, l, c, v = float(fb["Open"]), float(fb["High"]), float(fb["Low"]), float(fb["Close"]), float(fb["Volume"])
+            dates = [d.date() for d in df.index]
+            for i in range(1, len(df) - 1):
+                prev_h = float(df.iloc[i - 1]["High"])
+                prev_l = float(df.iloc[i - 1]["Low"])
+                o = float(df.iloc[i]["Open"])
+                h = float(df.iloc[i]["High"])
+                l = float(df.iloc[i]["Low"])
+                c = float(df.iloc[i]["Close"])
                 br = h - l
                 if br <= 0 or c <= 0:
                     continue
-                avg_fb_vol = (sum(fb_vols[-10:]) / len(fb_vols[-10:])) if len(fb_vols) >= 5 else 0.0
-                rvol = (v / avg_fb_vol) if avg_fb_vol > 0 else 0.0
-                fb_vols.append(v)
-
-                if d not in prev_hl:
-                    continue
-                prev_h, prev_l = prev_hl[d]
-                all_dates.add(d)
-
                 body_pct = (abs(c - o) / br) * 100.0
-                side = None
-                wick_pct = 0.0
-                sl = 0.0
-                risk = 0.0
+                d = dates[i]
+                ym = (d.year, d.month)
+                reg = regimes.get(ym, "SIDEWAYS")
 
-                if h > prev_h and c < prev_h and c < o:
-                    side = "PE"
-                    wick_pct = ((h - max(o, c)) / br) * 100.0
-                    sl = h
-                    risk = h - c
-                elif l < prev_l and c > prev_l and c > o:
-                    side = "CE"
-                    wick_pct = ((min(o, c) - l) / br) * 100.0
-                    sl = l
+                if l < prev_l and c > prev_l and c > o:
                     risk = c - l
-
-                if not side:
-                    continue
-                rp = (risk / c) * 100.0
-                if not (0.25 <= rp <= 2.50):
-                    continue
-
-                r15, r25, rtr, st = sim_trap(side, c, sl, risk, grp)
-                if st == "SKIP":
-                    continue
-
-                sc = int(min(100, wick_pct + (rvol * 15) + body_pct * 0.3))
-                by_date.setdefault(d, []).append({
-                    "symbol": sym,
-                    "side": side,
-                    "wick_pct": round(wick_pct, 1),
-                    "rvol": round(rvol, 2),
-                    "risk_pct": round(rp, 2),
-                    "score": sc,
-                    "r15": r15,
-                    "r25": r25,
-                    "rtr": rtr,
-                })
+                    rp = (risk / c) * 100.0
+                    if 0.50 <= rp <= 3.50:
+                        wick_pct = ((min(o, c) - l) / br) * 100.0
+                        sc = wick_pct + body_pct * 0.3
+                        r_val = sim_daily_trap("CE", c, l, risk, df, i + 1, max_hold=5)
+                        ce_by_date.setdefault(d, []).append({"symbol": sym, "r": r_val, "score": sc, "regime": reg, "year": d.year})
+                elif h > prev_h and c < prev_h and c < o:
+                    risk = h - c
+                    rp = (risk / c) * 100.0
+                    if 0.50 <= rp <= 3.50:
+                        wick_pct = ((h - max(o, c)) / br) * 100.0
+                        sc = wick_pct + body_pct * 0.3
+                        r_val = sim_daily_trap("PE", c, h, risk, df, i + 1, max_hold=5)
+                        pe_by_date.setdefault(d, []).append({"symbol": sym, "r": r_val, "score": sc, "regime": reg, "year": d.year})
 
             ok_cnt += 1
         except Exception:
             err_cnt += 1
 
-    if not all_dates:
-        send_telegram(f"🧪 *Trap Tuning Lab* — No data ({ok_cnt}/{len(FNO_SYMBOLS)} OK)")
+    ce_top = [sorted(ce_by_date[d], key=lambda x: x["score"], reverse=True)[0] for d in sorted(ce_by_date.keys())]
+    pe_top = [sorted(pe_by_date[d], key=lambda x: x["score"], reverse=True)[0] for d in sorted(pe_by_date.keys())]
+
+    if not ce_top and not pe_top:
+        send_telegram(f"📊 *2Y Regime Check* — No data ({ok_cnt}/{len(FNO_SYMBOLS)} OK)")
         return
 
-    sd = min(all_dates).strftime("%d %b")
-    ed = max(all_dates).strftime("%d %b %Y")
-
-    tests = [
-        ("Base (2.5R)", lambda t: True, "r25"),
-        ("Base + BE Trail @1.5R", lambda t: True, "rtr"),
-        ("CE-Only Trap (2.5R)", lambda t: t["side"] == "CE", "r25"),
-        ("PE-Only Trap (2.5R)", lambda t: t["side"] == "PE", "r25"),
-        ("Wick ≥ 35% (2.5R)", lambda t: t["wick_pct"] >= 35.0, "r25"),
-        ("RVol ≥ 1.2x (2.5R)", lambda t: t["rvol"] >= 1.2, "r25"),
-        ("Tight SL ≤ 1.5% (2.5R)", lambda t: t["risk_pct"] <= 1.5, "r25"),
-        ("Combo: W≥30%+SL≤1.5%+RV≥1x", lambda t: t["wick_pct"] >= 30.0 and t["risk_pct"] <= 1.5 and t["rvol"] >= 1.0, "r25"),
-        ("Combo + BE Trail @1.5R", lambda t: t["wick_pct"] >= 30.0 and t["risk_pct"] <= 1.5 and t["rvol"] >= 1.0, "rtr"),
-    ]
+    all_d = sorted(set(ce_by_date.keys()) | set(pe_by_date.keys()))
+    sd = all_d[0].strftime("%b %Y")
+    ed = all_d[-1].strftime("%b %Y")
 
     lines = [
-        f"🧪 *PDH/PDL Sweep Trap Tuning ({sd} – {ed})*",
-        f"🔎 *Scanned:* {ok_cnt}/{len(FNO_SYMBOLS)} OK | Top-1/day\n",
+        f"🌍 *2-Year Daily Trap Regime Check ({sd} – {ed})*",
+        f"🔎 *Scanned:* {ok_cnt}/{len(FNO_SYMBOLS)} OK | Top-1/day | MaxHold 5d | 2.5R Target\n",
+        "📈 *OVERALL (2 Years):*",
+        stats_line("CE PDL Sweep", ce_top),
+        stats_line("PE PDH Sweep", pe_top),
+        "",
+        "🟢 *CE PDL Sweep by NIFTY Regime:*",
+        stats_line("BULL months", [t for t in ce_top if t["regime"] == "BULL"]),
+        stats_line("SIDEWAYS months", [t for t in ce_top if t["regime"] == "SIDEWAYS"]),
+        stats_line("BEAR months", [t for t in ce_top if t["regime"] == "BEAR"]),
+        "",
+        "🔴 *PE PDH Sweep by NIFTY Regime:*",
+        stats_line("BULL months", [t for t in pe_top if t["regime"] == "BULL"]),
+        stats_line("SIDEWAYS months", [t for t in pe_top if t["regime"] == "SIDEWAYS"]),
+        stats_line("BEAR months", [t for t in pe_top if t["regime"] == "BEAR"]),
+        "",
+        "📅 *Year-by-Year (CE vs PE):*",
     ]
-    for name, pred, key in tests:
-        picks = pick_top1(by_date, pred)
-        s = summarize(picks, key)
-        lines.append(
-            f"• *{name}*: {s['n']}T | WR *{s['wr']}%* | Net *{s['net']:+}R* | Avg {s['avg']:+}R | PF *{s['pf']}* | MaxL {s['streak']}"
-        )
 
-    lines.append("\n⚠️ _Spot-price backtest (no brokerage/slippage/theta). Same-bar SL+TGT counted as SL._")
+    years = sorted(set(t["year"] for t in ce_top + pe_top))
+    for y in years:
+        lines.append(stats_line(f"{y} CE", [t for t in ce_top if t["year"] == y]))
+        lines.append(stats_line(f"{y} PE", [t for t in pe_top if t["year"] == y]))
+
+    lines.append("\n⚠️ _Daily proxy test (no brokerage/theta). Same-bar SL+TGT counted as SL._")
     send_telegram("\n".join(lines))
 
 
 if __name__ == "__main__":
     main()
-    
