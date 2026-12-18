@@ -10,7 +10,7 @@ import yfinance as yf
 warnings.filterwarnings("ignore")
 
 # ---- CONFIG ----
-TG_TOKEN = os.environ.get("TELEGRAM_TOKEN", "")
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 MAX_WORKERS = 12
