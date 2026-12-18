@@ -14,7 +14,8 @@ TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKE
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
 MAX_WORKERS = 12
-RR_MULT = 2.0  # Strict 1:2 Risk-Reward (Target = 2 x SL distance)
+SL_PCT = 0.010   # Fixed 1.0% spot SL
+TGT_PCT = 0.020  # Fixed 2.0% spot TGT (Strict 1:2 RR)
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -45,6 +46,10 @@ FO_SYMBOLS = [
     "GODFRYPHLP","KPRMILL","APARINDS","ABBOTINDIA","3MINDIA","GLAXO"
 ]
 
+WIN_1130 = {"09:15","09:30","09:45","10:00","10:15","10:30","10:45","11:00","11:15"}
+WIN_1330 = WIN_1130 | {"11:30","11:45","12:00","12:15","12:30","12:45","13:00","13:15"}
+WIN_1430 = WIN_1330 | {"13:30","13:45","14:00","14:15"}
+
 def send_telegram(text):
     if not TG_TOKEN or not TG_CHAT_ID:
         print("\n[TELEGRAM OUTPUT]\n" + text)
@@ -69,15 +74,6 @@ def fetch_symbol(sym):
         else:
             d15.index = d15.index.tz_convert("Asia/Kolkata")
 
-        # 15m ATR(14) shifted by 1 bar (zero lookahead!)
-        prev_cl = d15["Close"].shift(1)
-        tr = pd.concat([
-            d15["High"] - d15["Low"],
-            (d15["High"] - prev_cl).abs(),
-            (d15["Low"] - prev_cl).abs()
-        ], axis=1).max(axis=1)
-        d15["ATR14"] = tr.rolling(14).mean().shift(1)
-
         d15["Date"] = d15.index.date
         d15["HM"] = d15.index.strftime("%H:%M")
         daily = d15.groupby("Date").agg(
@@ -87,45 +83,52 @@ def fetch_symbol(sym):
             Close=("Close", "last"),
             Volume=("Volume", "sum")
         )
+        # Daily 20 EMA (shifted by 1 day later so ZERO lookahead!)
+        daily["EMA20"] = daily["Close"].ewm(span=20, adjust=False).mean()
         return sym, d15, daily
     except Exception:
         return sym, None, None
 
-def sim_rr_1to2(bars_after, side, entry, sl_dist):
-    """Strict 1:2 RR from SL distance. Hold till TGT, SL, or EOD 3:15 PM. Same-bar SL+TGT = SL."""
-    if sl_dist <= 0 or bars_after.empty:
-        return 0.0, 0.0, "SKIP"
-    if side == "CE":
-        sl = entry - sl_dist
-        tgt = entry + RR_MULT * sl_dist
-    else:
-        sl = entry + sl_dist
-        tgt = entry - RR_MULT * sl_dist
+def sim_trade(bars_after, side, entry, be_trail=False):
+    sl_dist = entry * SL_PCT
+    tgt_dist = entry * TGT_PCT
+    sl = (entry - sl_dist) if side == "CE" else (entry + sl_dist)
+    tgt = (entry + tgt_dist) if side == "CE" else (entry - tgt_dist)
+    be_trigger = (entry + sl_dist) if side == "CE" else (entry - sl_dist)
+    be_active = False
+
+    if bars_after.empty:
+        return 0.0, "SKIP"
 
     for _, row in bars_after.iterrows():
         hi, lo = float(row["High"]), float(row["Low"])
         sl_hit = (lo <= sl) if side == "CE" else (hi >= sl)
         tgt_hit = (hi >= tgt) if side == "CE" else (lo <= tgt)
+
         if sl_hit:
-            return -1.0, -sl_dist / entry, "SL"
+            return (0.0, "BE") if be_active else (-1.0, "SL")
         if tgt_hit:
-            return RR_MULT, (RR_MULT * sl_dist) / entry, "TGT"
+            return 2.0, "TGT"
+
+        if be_trail and not be_active:
+            hit_1r = (hi >= be_trigger) if side == "CE" else (lo <= be_trigger)
+            if hit_1r:
+                be_active = True
+                sl = entry
 
     exit_px = float(bars_after["Close"].iloc[-1])
     move = (exit_px - entry) if side == "CE" else (entry - exit_px)
-    return move / sl_dist, move / entry, "EOD"
+    return move / sl_dist, "EOD"
 
 def summarize(name, trades, total_days):
     if not trades:
         return f"• {name}: 0 trades"
     df = pd.DataFrame(trades)
     n = len(df)
-    active_days = df["date"].nunique()
     wins = (df["r"] > 0).sum()
     wr = 100.0 * wins / n
     net_r = df["r"].sum()
     avg_r = df["r"].mean()
-    avg_sl_pct = df["sl_pct"].mean() * 100.0
     gp = df.loc[df["r"] > 0, "r"].sum()
     gl = abs(df.loc[df["r"] <= 0, "r"].sum())
     pf = (gp / gl) if gl > 0 else 99.9
@@ -136,18 +139,18 @@ def summarize(name, trades, total_days):
             max_ls = max(max_ls, cur_ls)
         else:
             cur_ls = 0
-    ce_cnt = (df["side"] == "CE").sum()
-    pe_cnt = (df["side"] == "PE").sum()
+    ce = (df["side"] == "CE").sum()
+    pe = (df["side"] == "PE").sum()
     outs = " | ".join(f"{k}:{v}" for k, v in df["outcome"].value_counts().to_dict().items())
     return (
-        f"*{name}*\n"
-        f"  Trades: {n} (CE:{ce_cnt}/PE:{pe_cnt} | {active_days}/{total_days} din) | WR: {wr:.1f}%\n"
-        f"  Net: {net_r:+.2f}R (Avg {avg_r:+.2f}R | AvgSL: {avg_sl_pct:.2f}%) | PF: {pf:.2f} | MaxL: {max_ls}\n"
+        f"{name}\n"
+        f"  {n}T (CE:{ce}/PE:{pe} | {df['date'].nunique()}/{total_days}d) | WR:{wr:.1f}%\n"
+        f"  Net: {net_r:+.2f}R (Avg {avg_r:+.2f}R) | PF:{pf:.2f} | MaxL:{max_ls}\n"
         f"  Exits: {outs}"
     )
 
 def main():
-    print(f"Fetching 60D 15m data for {len(FO_SYMBOLS)} NSE F&O stocks...")
+    print(f"Fetching 60D 15m data for {len(FO_SYMBOLS)} stocks...")
     data = {}
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         futs = [ex.submit(fetch_symbol, s) for s in FO_SYMBOLS]
@@ -160,12 +163,11 @@ def main():
     all_dates = sorted({d for _, daily in data.values() for d in daily.index})
     test_dates = all_dates[10:]
 
-    # Live Chalti-Train triggers (09:15 to 11:30 earliest burst candle: range>=0.7%, body>=60%, RVol>=2.0x)
-    cand_live = {}
-    # 09:30 Fast Opening Tezi (1st 15m candle body>=0.7%, body>=55%, RVol>=1.5x)
-    cand_open = {}
-
-    MORNING_HMS = {"09:15","09:30","09:45","10:00","10:15","10:30","10:45","11:00","11:15"}
+    cand_1130 = {}
+    cand_trend = {}
+    cand_1330 = {}
+    cand_1430 = {}
+    slot_counts = {}  # (date, hm) -> match count
 
     for sym, (d15, daily) in data.items():
         slot_avg = (
@@ -179,35 +181,25 @@ def main():
         dates_list = list(daily.index)
         for idx in range(10, len(dates_list)):
             d = dates_list[idx]
+            prev_d = dates_list[idx - 1]
             if d not in test_dates:
                 continue
+
+            prev_cl = float(daily.loc[prev_d, "Close"])
+            prev_ema = float(daily.loc[prev_d, "EMA20"])
+
             day_bars = d15[d15["Date"] == d]
             if len(day_bars) < 6:
                 continue
 
-            # 09:30 Opening Tezi
-            b0 = day_bars.iloc[0]
-            if b0["HM"] == "09:15":
-                op, hi, lo, cl, vol = float(b0["Open"]), float(b0["High"]), float(b0["Low"]), float(b0["Close"]), float(b0["Volume"])
-                atr = float(b0["ATR14"]) if pd.notna(b0["ATR14"]) else (hi - lo)
-                rng = hi - lo
-                if rng > 0 and op > 0:
-                    av = float(slot_avg.loc[("09:15", d)]) if (("09:15", d) in slot_avg.index and pd.notna(slot_avg.loc[("09:15", d)]) and slot_avg.loc[("09:15", d)] > 0) else 0.0
-                    rvol = (vol / av) if av > 0 else 1.0
-                    body = abs(cl - op)
-                    if (body / op) >= 0.007 and (body / rng) >= 0.55 and rvol >= 1.5:
-                        side = "CE" if cl > op else "PE"
-                        score = (body / op) * 1000.0 + rvol * 20.0
-                        cand_open.setdefault(d, []).append((score, sym, side, cl, atr, day_bars.iloc[1:]))
+            got_1130 = got_trend = got_1330 = got_1430 = False
 
-            # Live Chalti-Train (09:15 - 11:30)
             for bi in range(1, len(day_bars) - 2):
                 brow = day_bars.iloc[bi]
                 hm = brow["HM"]
-                if hm not in MORNING_HMS:
+                if hm not in WIN_1430:
                     continue
                 op, hi, lo, cl, vol = float(brow["Open"]), float(brow["High"]), float(brow["Low"]), float(brow["Close"]), float(brow["Volume"])
-                atr = float(brow["ATR14"]) if pd.notna(brow["ATR14"]) else (hi - lo)
                 rng = hi - lo
                 if rng <= 0 or op <= 0 or (rng / op) < 0.007:
                     continue
@@ -219,58 +211,96 @@ def main():
                     continue
 
                 side = "CE" if cl > op else "PE"
-                # 2-bar swing SL (gives 1 full previous candle breathing room + 0.1% buffer)
-                prev_bar = day_bars.iloc[bi - 1]
-                if side == "CE":
-                    swing_sl = min(lo, float(prev_bar["Low"])) * 0.999
-                    swing_dist = max(cl - swing_sl, cl * 0.004)
-                else:
-                    swing_sl = max(hi, float(prev_bar["High"])) * 1.001
-                    swing_dist = max(swing_sl - cl, cl * 0.004)
+                ba = day_bars.iloc[bi + 1:]
+                rec = (hm, -rvol, sym, side, cl, ba)
 
-                cand_live.setdefault(d, []).append((hm, -rvol, sym, side, cl, atr, swing_dist, day_bars.iloc[bi + 1:]))
-                break
+                if hm in WIN_1130:
+                    slot_counts[(d, hm)] = slot_counts.get((d, hm), 0) + 1
+                    if not got_1130:
+                        cand_1130.setdefault(d, []).append(rec)
+                        got_1130 = True
+                    trend_ok = (side == "CE" and prev_cl > prev_ema) or (side == "PE" and prev_cl < prev_ema)
+                    if trend_ok and not got_trend:
+                        cand_trend.setdefault(d, []).append(rec)
+                        got_trend = True
 
-    tr_atr, tr_swing, tr_fix1, tr_open_atr = [], [], [], []
+                if hm in WIN_1330 and not got_1330:
+                    cand_1330.setdefault(d, []).append(rec)
+                    got_1330 = True
+
+                if not got_1430:
+                    cand_1430.setdefault(d, []).append(rec)
+                    got_1430 = True
+
+    tr_base, tr_be, tr_trend, tr_1330, tr_1430 = [], [], [], [], []
     for d in test_dates:
-        if d in cand_live:
-            cand_live[d].sort(key=lambda x: (x[0], x[1]))
-            _, _, sym, side, cl, atr, swing_dist, ba = cand_live[d][0]
+        if d in cand_1130:
+            cand_1130[d].sort(key=lambda x: (x[0], x[1]))
+            hm, _, sym, side, cl, ba = cand_1130[d][0]
+            r, out = sim_trade(ba, side, cl, be_trail=False)
+            tr_base.append({"date": d, "sym": sym, "side": side, "r": r, "outcome": out})
+            r_b, out_b = sim_trade(ba, side, cl, be_trail=True)
+            tr_be.append({"date": d, "sym": sym, "side": side, "r": r_b, "outcome": out_b})
 
-            # 1) 1.2x ATR(14) Breathing SL (Target = 2.4x ATR)
-            sl_d1 = max(atr * 1.2, cl * 0.004)
-            r1, _, o1 = sim_rr_1to2(ba, side, cl, sl_d1)
-            tr_atr.append({"date": d, "sym": sym, "side": side, "r": r1, "sl_pct": sl_d1 / cl, "outcome": o1})
+        if d in cand_trend:
+            cand_trend[d].sort(key=lambda x: (x[0], x[1]))
+            hm, _, sym, side, cl, ba = cand_trend[d][0]
+            r, out = sim_trade(ba, side, cl, be_trail=False)
+            tr_trend.append({"date": d, "sym": sym, "side": side, "r": r, "outcome": out})
 
-            # 2) 2-Candle Swing SL + 0.1% buffer
-            r2, _, o2 = sim_rr_1to2(ba, side, cl, swing_dist)
-            tr_swing.append({"date": d, "sym": sym, "side": side, "r": r2, "sl_pct": swing_dist / cl, "outcome": o2})
+        if d in cand_1330:
+            cand_1330[d].sort(key=lambda x: (x[0], x[1]))
+            hm, _, sym, side, cl, ba = cand_1330[d][0]
+            r, out = sim_trade(ba, side, cl, be_trail=False)
+            tr_1330.append({"date": d, "sym": sym, "side": side, "r": r, "outcome": out})
 
-            # 3) Fixed 1.0% Spot SL -> Target 2.0% Spot
-            sl_d3 = cl * 0.010
-            r3, _, o3 = sim_rr_1to2(ba, side, cl, sl_d3)
-            tr_fix1.append({"date": d, "sym": sym, "side": side, "r": r3, "sl_pct": 0.010, "outcome": o3})
+        if d in cand_1430:
+            cand_1430[d].sort(key=lambda x: (x[0], x[1]))
+            hm, _, sym, side, cl, ba = cand_1430[d][0]
+            r, out = sim_trade(ba, side, cl, be_trail=False)
+            tr_1430.append({"date": d, "sym": sym, "side": side, "r": r, "outcome": out})
 
-        if d in cand_open:
-            cand_open[d].sort(key=lambda x: x[0], reverse=True)
-            _, sym, side, cl, atr, ba = cand_open[d][0]
-            sl_d4 = max(atr * 1.2, cl * 0.004)
-            r4, _, o4 = sim_rr_1to2(ba, side, cl, sl_d4)
-            tr_open_atr.append({"date": d, "sym": sym, "side": side, "r": r4, "sl_pct": sl_d4 / cl, "outcome": o4})
+    # Month-wise + CE/PE breakdown for Baseline v8
+    dfb = pd.DataFrame(tr_base)
+    breakdown = ""
+    if not dfb.empty:
+        dfb["ym"] = pd.to_datetime(dfb["date"]).dt.strftime("%Y-%m")
+        m_lines = []
+        for ym, g in dfb.groupby("ym"):
+            m_lines.append(f"  {ym}: {len(g)}T | WR {100*(g['r']>0).mean():.0f}% | {g['r'].sum():+.2f}R")
+        ce_g = dfb[dfb["side"] == "CE"]
+        pe_g = dfb[dfb["side"] == "PE"]
+        breakdown = (
+            "\n--- Base v8 Breakdown ---\n"
+            + "\n".join(m_lines)
+            + f"\n  CE: {len(ce_g)}T | WR {100*(ce_g['r']>0).mean() if len(ce_g) else 0:.1f}% | {ce_g['r'].sum():+.2f}R"
+            + f"\n  PE: {len(pe_g)}T | WR {100*(pe_g['r']>0).mean() if len(pe_g) else 0:.1f}% | {pe_g['r'].sum():+.2f}R"
+        )
+
+    # Candidate density check
+    if slot_counts:
+        vals = list(slot_counts.values())
+        avg_c = sum(vals) / len(vals)
+        max_c = max(vals)
+        slot_info = f"Avg matches/active scan: {avg_c:.1f} | Max: {max_c}"
+    else:
+        slot_info = "N/A"
 
     n_days = len(test_dates)
     dt_range = f"{test_dates[0]} to {test_dates[-1]}" if test_dates else "N/A"
     msg = (
-        f"🚂 *Chalti-Train 1:2 RR SL Comparison (60D 15m)*\n"
-        f"📅 {dt_range} ({n_days} days) | {ok_cnt}/{len(FO_SYMBOLS)} OK\n"
-        f"🎯 Strict 1:2 RR (TGT = 2×SL) | Hold till EOD 3:15 PM\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        + summarize("1) Chalti-Train + 1.2×ATR SL", tr_atr, n_days) + "\n\n"
-        + summarize("2) Chalti-Train + 2-Candle Swing SL", tr_swing, n_days) + "\n\n"
-        + summarize("3) Chalti-Train + Fixed 1.0% SL (TGT 2%)", tr_fix1, n_days) + "\n\n"
-        + summarize("4) 09:30 Open Tezi + 1.2×ATR SL", tr_open_atr, n_days) + "\n"
-        f"━━━━━━━━━━━━━━━━━━\n"
-        f"⚠️ Same-bar SL+TGT = SL. No brokerage/theta deducted."
+        f"v8 Deep-Check Backtest (60D 15m)\n"
+        f"{dt_range} ({n_days} days) | {ok_cnt}/{len(FO_SYMBOLS)} OK\n"
+        f"Fixed 1.0% SL | 2.0% TGT (1:2 RR) | {slot_info}\n"
+        f"------------------------\n"
+        + summarize("A) Base v8 (9:15-11:30)", tr_base, n_days) + "\n\n"
+        + summarize("B) v8 + Daily 20 EMA Trend", tr_trend, n_days) + "\n\n"
+        + summarize("C) Window 9:15-1:30 PM", tr_1330, n_days) + "\n\n"
+        + summarize("D) Window 9:15-2:30 PM", tr_1430, n_days) + "\n\n"
+        + summarize("E) Base v8 + BE Trail @ +1R", tr_be, n_days) + "\n"
+        + breakdown + "\n"
+        f"------------------------\n"
+        f"Note: Same-bar SL+TGT = SL. No brokerage/theta deducted."
     )
     send_telegram(msg)
 
