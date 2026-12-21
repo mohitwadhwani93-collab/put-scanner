@@ -5,7 +5,7 @@ import pandas as pd, requests, yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-# ---- CONFIG (v8.1 Breakout + Auto-TOTP FYERS v3) ----
+# ---- CONFIG (v8.2+NIFTY NR Breakout + Auto-TOTP FYERS v3) ----
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "").strip()
@@ -21,7 +21,7 @@ MIN_RANGE_PCT = 0.007
 MIN_BODY_PCT = 0.60
 MIN_RVOL = 3.0
 SL_PCT = 0.010
-TGT_PCT = 0.020
+TGT_PCT = 0.030          # Strict 1:3 RR (60D: +26.12R, PF 2.35, MaxL 3, Dec +5.1R)
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -63,6 +63,27 @@ def send_telegram(text):
 def _b64(s):
     return base64.b64encode(s.encode("ascii")).decode("ascii")
 
+def get_nifty_dir_today(today_ist):
+    ndir = {}
+    try:
+        df = yf.download("^NSEI", period="5d", interval="15m", progress=False, auto_adjust=False)
+        if df is None or df.empty:
+            return ndir
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[["Open", "Close"]].dropna().copy()
+        df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
+        df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
+        tdf = df[df["Date"] == today_ist]
+        if tdf.empty:
+            return ndir
+        do = float(tdf.iloc[0]["Open"])
+        for _, r in tdf.iterrows():
+            ndir[r["HM"]] = 1 if float(r["Close"]) >= do else -1
+    except Exception:
+        pass
+    return ndir
+
 def get_fyers_token():
     if FYERS_ACCESS_TOKEN:
         return FYERS_ACCESS_TOKEN, ""
@@ -87,7 +108,7 @@ def get_fyers_token():
             "https://api-t1.fyers.in/api/v3/token",
             headers={"authorization": f"Bearer {bearer}"},
             json={"fyers_id": FYERS_USER_ID, "app_id": app_prefix, "redirect_uri": FYERS_REDIRECT_URI,
-                  "appType": app_type, "code_challenge": "", "state": "v81", "scope": "", "nonce": "",
+                  "appType": app_type, "code_challenge": "", "state": "v82", "scope": "", "nonce": "",
                   "response_type": "code", "create_cookie": True},
             timeout=15
         ).json()
@@ -171,7 +192,7 @@ def fetch_fyers_option_details(sym, side, spot_price, today_ist):
         return {"expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
     except Exception as e:
         return None, f"FYERS error: {str(e)[:80]}"
-def scan_symbol(sym, today_ist):
+def scan_symbol(sym, today_ist, ndir):
     try:
         df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
         if df is None or df.empty or len(df) < 30:
@@ -181,6 +202,14 @@ def scan_symbol(sym, today_ist):
         df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
         df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
+
+        prev_daily = df[df["Date"] < today_ist].groupby("Date").agg(dh=("High", "max"), dl=("Low", "min"))
+        if len(prev_daily) < 6:
+            return None, True
+        drng = prev_daily["dh"] - prev_daily["dl"]
+        if not (float(drng.iloc[-1]) < float(drng.iloc[-6:-1].mean())):
+            return None, True
+
         tdf = df[df["Date"] == today_ist]
         if len(tdf) < 2:
             return None, True
@@ -203,13 +232,18 @@ def scan_symbol(sym, today_ist):
         if rvol < MIN_RVOL:
             return None, True
         side = "CE" if cl > op else "PE"
+        # NIFTY Intraday Align (Green->CE only, Red->PE only)
+        nd = ndir.get(hm, 0)
+        if nd != 0 and ((side == "CE" and nd != 1) or (side == "PE" and nd != -1)):
+            return None, True
         if not ((cl > float(prior_today["High"].max())) if side == "CE" else (cl < float(prior_today["Low"].min()))):
             return None, True
         return {
             "sym": sym, "side": side, "hm": hm, "entry": cl,
             "sl": cl * (1 - SL_PCT) if side == "CE" else cl * (1 + SL_PCT),
             "tgt": cl * (1 + TGT_PCT) if side == "CE" else cl * (1 - TGT_PCT),
-            "rng_pct": (rng / op) * 100, "body_pct": (abs(cl - op) / rng) * 100, "rvol": rvol,
+            "rng_pct": (rng / op) * 100, "body_pct": (abs(cl - op) / rng) * 100,
+            "rvol": rvol, "nifty": "UP" if nd == 1 else ("DN" if nd == -1 else "?"),
         }, True
     except Exception:
         return None, False
@@ -218,16 +252,17 @@ def main():
     now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
     today_ist = now_ist.date()
     exp_lbl = get_expiry_label(today_ist)
+    ndir = get_nifty_dir_today(today_ist)
     matches, ok_cnt = [], 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for f in as_completed([ex.submit(scan_symbol, s, today_ist) for s in FO_SYMBOLS]):
+        for f in as_completed([ex.submit(scan_symbol, s, today_ist, ndir) for s in FO_SYMBOLS]):
             res, ok = f.result()
             ok_cnt += int(ok)
             if res: matches.append(res)
     failed = len(FO_SYMBOLS) - ok_cnt
     ts = now_ist.strftime("%d %b %Y, %H:%M IST")
     if not matches:
-        send_telegram(f"Mohit v8.1 Breakout ({ts})\nNo Top-1 Day H/L + RVol>=3x match\nNext scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)")
+        send_telegram(f"Mohit v8.2+NIFTY Breakout ({ts})\nNo Top-1 NR + NIFTY-Aligned match\nNext scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)")
         return
     matches.sort(key=lambda x: x["rvol"], reverse=True)
     top = matches[0]
@@ -242,11 +277,11 @@ def main():
         ir = (sk - st) if top["side"] == "CE" else (sk + st)
         opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-ITM):  {top['sym']} {exp_lbl} {int(ir) if st >= 5 else ir} {top['side']}\nFYERS Note:   {ferr} (live LTP app me check karein)"
     send_telegram(
-        f"Mohit v8.1 Breakout | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
+        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
         f"{opt_txt}\n------------------------\n"
-        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+2%)\n"
-        f"RR: Strict 1:2 | Hard Exit: 3:15 PM IST\n"
-        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x\n"
+        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+3%)\n"
+        f"RR: Strict 1:3 | Hard Exit: 3:15 PM IST\n"
+        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | NR: YES | NIFTY: {top['nifty']}\n"
         f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
     )
 
