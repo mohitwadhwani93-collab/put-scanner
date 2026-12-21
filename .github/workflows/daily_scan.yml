@@ -16,12 +16,16 @@ jobs:
           python-version: "3.11"
 
       - name: Install dependencies
-        run: pip install --quiet yfinance pandas requests fyers-apiv3
+        run: pip install --quiet yfinance pandas requests fyers-apiv3 pyotp
 
-      - name: Run v8 Chalti-Train Scanner
+      - name: Run v8.1 Chalti-Train Scanner
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           FYERS_APP_ID: ${{ secrets.FYERS_APP_ID }}
+          FYERS_SECRET_KEY: ${{ secrets.FYERS_SECRET_KEY }}
+          FYERS_USER_ID: ${{ secrets.FYERS_USER_ID }}
+          FYERS_PIN: ${{ secrets.FYERS_PIN }}
+          FYERS_TOTP_KEY: ${{ secrets.FYERS_TOTP_KEY }}
           FYERS_ACCESS_TOKEN: ${{ secrets.FYERS_ACCESS_TOKEN }}
         run: python mohit_put_scanner.py
