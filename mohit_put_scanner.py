@@ -1,332 +1,288 @@
-import calendar
-from datetime import datetime, timedelta, timezone
 import os
+import time
+import warnings
+import datetime as dt
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
 import pandas as pd
 import requests
 import yfinance as yf
 
-# Full liquid NSE F&O universe (226 symbols)
-FNO_SYMBOLS = sorted(set([
-    "ABB", "ABCAPITAL", "ABFRL", "ACC", "ADANIENSOL", "ADANIENT", "ADANIGREEN", "ADANIPORTS",
-    "ALKEM", "AMBER", "AMBUJACEM", "ANGELONE", "APLAPOLLO", "APOLLOHOSP", "ASHOKLEY", "ASIANPAINT",
-    "ASTRAL", "ATUL", "AUBANK", "AUROPHARMA", "AXISBANK", "BAJAJ-AUTO", "BAJAJFINSV", "BAJFINANCE",
-    "BANDHANBNK", "BANKBARODA", "BDL", "BEL", "BERGEPAINT", "BHARATFORG", "BHARTIARTL", "BHEL",
-    "BIOCON", "BLUESTARCO", "BOSCHLTD", "BPCL", "BRITANNIA", "BSE", "CAMS", "CANBK",
-    "CDSL", "CESC", "CGPOWER", "CHAMBLFERT", "CHOLAFIN", "CIPLA", "COALINDIA", "COCHINSHIP",
-    "COFORGE", "COLPAL", "CONCOR", "COROMANDEL", "CROMPTON", "CUMMINSIND", "CYIENT", "DABUR",
-    "DALBHARAT", "DEEPAKNTR", "DELHIVERY", "DEVYANI", "DIVISLAB", "DIXON", "DLF", "DMART",
-    "DRREDDY", "EICHERMOT", "ESCORTS", "ETERNAL", "EXIDEIND", "FEDERALBNK", "FORTIS", "GAIL",
-    "GLENMARK", "GMRAIRPORT", "GODREJCP", "GODREJPROP", "GRANULES", "GRASIM", "GRSE", "GUJGASLTD",
-    "HAL", "HAVELLS", "HCLTECH", "HDFCAMC", "HDFCBANK", "HDFCLIFE", "HEROMOTOCO", "HINDALCO",
-    "HINDPETRO", "HINDUNILVR", "HINDZINC", "HUDCO", "HYUNDAI", "ICICIBANK", "ICICIGI", "ICICIPRULI",
-    "IDFCFIRSTB", "IEX", "IGL", "INDHOTEL", "INDIANB", "INDIGO", "INDUSINDBK", "INDUSTOWER",
-    "INFY", "INOXWIND", "IOC", "IRCTC", "IREDA", "IRFC", "ITC", "JINDALSTEL",
-    "JIOFIN", "JKCEMENT", "JSWENERGY", "JSWSTEEL", "JUBLFOOD", "KALYANKJIL", "KAYNES", "KEI",
-    "KFINTECH", "KOTAKBANK", "KPITTECH", "LALPATHLAB", "LAURUSLABS", "LICHSGFIN", "LICI", "LODHA",
-    "LT", "LTF", "LTTS", "LUPIN", "M&M", "M&MFIN", "MANAPPURAM", "MANKIND",
-    "MARICO", "MARUTI", "MAXHEALTH", "MAZDOCK", "MCX", "MFSL", "MGL", "MOTHERSON",
-    "MPHASIS", "MUTHOOTFIN", "NATIONALUM", "NAUKRI", "NAVINFLUOR", "NBCC", "NCC", "NESTLEIND",
-    "NHPC", "NMDC", "NTPC", "NYKAA", "OBEROIRLTY", "OFSS", "OIL", "ONGC",
-    "PAGEIND", "PATANJALI", "PAYTM", "PERSISTENT", "PETRONET", "PFC", "PGEL", "PHOENIXLTD",
-    "PIDILITIND", "PIIND", "PNB", "PNBHOUSING", "POLICYBZR", "POLYCAB", "POWERGRID", "PREMIERENE",
-    "PRESTIGE", "RADICO", "RBLBANK", "RECLTD", "RELIANCE", "RVNL", "SAIL", "SBICARD",
-    "SBILIFE", "SBIN", "SHREECEM", "SHRIRAMFIN", "SIEMENS", "SJVN", "SOLARINDS", "SONACOMS",
-    "SRF", "SUNPHARMA", "SUPREMEIND", "SUZLON", "SWIGGY", "SYNGENE", "TATACHEM", "TATACOMM",
-    "TATACONSUM", "TATAELXSI", "TATAPOWER", "TATASTEEL", "TCS", "TECHM", "THERMAX", "TIINDIA",
-    "TITAN", "TORNTPHARM", "TORNTPOWER", "TRENT", "TVSMOTOR", "UBL", "ULTRACEMCO", "UNIONBANK",
-    "UNITDSPR", "UNOMINDA", "UPL", "VBL", "VEDL", "VOLTAS", "WAAREEENER", "WIPRO",
-    "YESBANK", "ZYDUSLIFE",
-]))
+warnings.filterwarnings("ignore")
 
-IST = timezone(timedelta(hours=5, minutes=30))
+# ---- CONFIG (v8 Chalti-Train Live + FYERS API v3 Option Chain) ----
+TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
+TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 
+FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "").strip()
+FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "").strip()
 
-def normalize_df(df: pd.DataFrame) -> pd.DataFrame:
-    if df is None or df.empty:
-        return pd.DataFrame()
-    if isinstance(df.columns, pd.MultiIndex):
-        df = df.copy()
-        df.columns = df.columns.get_level_values(0)
-    return df.dropna(subset=["Open", "High", "Low", "Close"])
+MAX_WORKERS = 12
+MIN_RANGE_PCT = 0.007   # >= 0.7% 15m candle range (speed)
+MIN_BODY_PCT = 0.60     # >= 60% solid body (low wick)
+MIN_RVOL = 2.0          # >= 2.0x vs 10-day avg volume for same 15m slot
+SL_PCT = 0.010          # Fixed 1.0% spot SL (~15-20% option)
+TGT_PCT = 0.020         # Fixed 2.0% spot TGT (Strict 1:2 RR, ~30-40% option)
 
+FO_SYMBOLS = [
+    "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
+    "AMBER","AMBUJACEM","ANGELONE","APLAPOLLO","APOLLOHOSP","ASHOKLEY","ASIANPAINT","ASTRAL",
+    "AUBANK","AUROPHARMA","AXISBANK","BAJAJ-AUTO","BAJAJFINSV","BAJFINANCE","BANDHANBNK",
+    "BANKBARODA","BANKINDIA","BDL","BEL","BHARATFORG","BHARTIARTL","BHEL","BIOCON","BLUESTARCO",
+    "BOSCHLTD","BPCL","BRITANNIA","BSE","CAMS","CANBK","CDSL","CGPOWER","CHOLAFIN","CIPLA",
+    "COALINDIA","COFORGE","COLPAL","CONCOR","CROMPTON","CUMMINSIND","CYIENT","DABUR","DALBHARAT",
+    "DELHIVERY","DIVISLAB","DIXON","DLF","DMART","DRREDDY","EICHERMOT","ETERNAL","EXIDEIND",
+    "FEDERALBNK","FORTIS","GAIL","GLENMARK","GMRAIRPORT","GODREJCP","GODREJPROP","GRASIM",
+    "HAL","HAVELLS","HCLTECH","HDFCAMC","HDFCBANK","HDFCLIFE","HEROMOTOCO","HFCL","HINDALCO",
+    "HINDPETRO","HINDUNILVR","HINDZINC","HUDCO","ICICIBANK","ICICIGI","ICICIPRULI","IDEA",
+    "IDFCFIRSTB","IEX","IGL","IIFL","INDHOTEL","INDIANB","INDIGO","INDUSINDBK","INDUSTOWER",
+    "INFY","INOXWIND","IOC","IRB","IRCTC","IREDA","IRFC","ITC","JINDALSTEL","JIOFIN",
+    "JSWENERGY","JSWSTEEL","JUBLFOOD","KALYANKJIL","KAYNES","KEI","KFINTECH","KOTAKBANK",
+    "KPITTECH","LAURUSLABS","LICHSGFIN","LICI","LODHA","LT","LTF","LTIM","LUPIN","M&M",
+    "MANAPPURAM","MANKIND","MARICO","MARUTI","MAXHEALTH","MAZDOCK","MCX","MFSL","MOTHERSON",
+    "MPHASIS","MUTHOOTFIN","NATIONALUM","NAUKRI","NBCC","NCC","NESTLEIND","NHPC","NMDC",
+    "NTPC","NYKAA","OBEROIRLTY","OFSS","OIL","ONGC","PAGEIND","PATANJALI","PAYTM","PERSISTENT",
+    "PETRONET","PFC","PGEL","PHOENIXLTD","PIDILITIND","PIIND","PNB","PNBHOUSING","POLICYBZR",
+    "POLYCAB","POWERGRID","PPLPHARMA","PRESTIGE","RBLBANK","RECLTD","RELIANCE","RVNL","SAIL",
+    "SBICARD","SBILIFE","SBIN","SHREECEM","SHRIRAMFIN","SIEMENS","SJVN","SOLARINDS","SONACOMS",
+    "SRF","SUNPHARMA","SUPREMEIND","SYNGENE","TATACONSUM","TATAELXSI","TATAPOWER","TATASTEEL",
+    "TATATECH","TCS","TECHM","TIINDIA","TITAN","TORNTPHARM","TRENT","TVSMOTOR","ULTRACEMCO",
+    "UNIONBANK","UNITDSPR","UNOMINDA","UPL","VBL","VEDL","VOLTAS","WIPRO","YESBANK","ZYDUSLIFE",
+    "PREMIERENE","WAAREEENER","SWIGGY","HYUNDAI","NTPCGREEN","BAJAJHFL","ENRIN","FORCE",
+    "FORCEMOT","NAM-INDIA","COROMANDEL","MUTHOOTMF","RADICO","SUNDRMFAST","THERMAX","TATAINVEST",
+    "GODFRYPHLP","KPRMILL","APARINDS","ABBOTINDIA","3MINDIA","GLAXO"
+]
 
-def to_ist_index(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    if df.index.tz is None:
-        df.index = df.index.tz_localize("UTC").tz_convert(IST)
-    else:
-        df.index = df.index.tz_convert(IST)
-    return df
-
-
-def get_expiry_month(min_dte: int = 5) -> str:
-    today = datetime.now(IST).date()
-    year, month = today.year, today.month
-    last_day = calendar.monthrange(year, month)[1]
-    expiry = datetime(year, month, last_day).date()
-    while expiry.weekday() != 1:
-        expiry -= timedelta(days=1)
-    if (expiry - today).days >= min_dte:
-        return expiry.strftime("%b").upper()
-    next_month = 1 if month == 12 else month + 1
-    next_year = year + 1 if month == 12 else year
-    return datetime(next_year, next_month, 1).strftime("%b").upper()
-
-
-def has_upcoming_earnings(symbol: str, days_ahead: int = 3) -> bool:
+def send_telegram(text):
+    if not TG_TOKEN or not TG_CHAT_ID:
+        print("\n[TELEGRAM OUTPUT]\n" + text)
+        return
+    url = "https://" + f"api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
-        cal = yf.Ticker(f"{symbol}.NS").calendar
-        if not cal or not isinstance(cal, dict):
-            return False
-        dates = cal.get("Earnings Date")
-        if not dates:
-            return False
-        if not isinstance(dates, (list, tuple)):
-            dates = [dates]
-        today = datetime.now(IST).date()
-        cutoff = today + timedelta(days=days_ahead)
-        for d in dates:
-            if hasattr(d, "date"):
-                d = d.date()
-            if today <= d <= cutoff:
-                return True
-        return False
-    except Exception:
-        return False
+        requests.post(url, data={"chat_id": TG_CHAT_ID, "text": text}, timeout=15)
+    except Exception as e:
+        print("TG error:", e)
 
+def get_expiry_label(today_ist):
+    """Last Tuesday approximation: use next month if near month-end (< 5 days left)."""
+    year, month = today_ist.year, today_ist.month
+    next_m = dt.date(year + 1, 1, 1) if month == 12 else dt.date(year, month + 1, 1)
+    last_day = next_m - dt.timedelta(days=1)
+    offset = (last_day.weekday() - 1) % 7
+    expiry_dt = last_day - dt.timedelta(days=offset)
+    if (expiry_dt - today_ist).days < 5:
+        after_m = dt.date(next_m.year + 1, 1, 1) if next_m.month == 12 else dt.date(next_m.year, next_m.month + 1, 1)
+        return after_m.strftime("%b").upper() if after_m != next_m else next_m.strftime("%b").upper()
+    return today_ist.strftime("%b").upper()
 
-def suggest_atm_strike(price: float) -> int:
+def get_strike_step(price):
     if price < 100:
-        step = 2.5
-    elif price < 300:
-        step = 5
-    elif price < 600:
-        step = 10
-    elif price < 1500:
-        step = 20
-    elif price < 3000:
-        step = 50
-    else:
-        step = 100
-    return int(round(price / step) * step)
+        return 2.5
+    elif price < 250:
+        return 5
+    elif price < 500:
+        return 10
+    elif price < 1000:
+        return 20
+    elif price < 2500:
+        return 50
+    elif price < 5000:
+        return 100
+    return 200
 
+def round_atm_strike(price):
+    step = get_strike_step(price)
+    val = round(price / step) * step
+    return int(val) if step >= 5 else val
 
-def get_nifty_regime(target_date) -> tuple[str, str]:
+def fetch_fyers_option_details(sym, side, spot_price, today_ist):
+    """Fetch live ATM + 1-ITM Option Chain details (LTP, Bid-Ask, OI, Delta/IV) from FYERS API v3."""
+    if not FYERS_APP_ID or not FYERS_ACCESS_TOKEN:
+        return None, "FYERS_APP_ID / FYERS_ACCESS_TOKEN missing"
     try:
-        df = normalize_df(yf.download("^NSEI", period="3mo", interval="1d", progress=False, auto_adjust=True))
-        df = df[[d.date() < target_date for d in df.index]]
-        if len(df) < 25:
-            return "SIDEWAYS", "NIFTY data insufficient"
-        ema20 = df["Close"].ewm(span=20, adjust=False).mean()
-        last_close = float(df["Close"].iloc[-1])
-        last_ema20 = float(ema20.iloc[-1])
-        diff_pct = ((last_close - last_ema20) / last_ema20) * 100.0
-        detail = f"NIFTY ₹{last_close:,.0f} vs 20EMA ₹{last_ema20:,.0f} ({diff_pct:+.2f}%)"
-        if diff_pct > 0.50:
-            return "BULL", detail
-        if diff_pct < -0.50:
-            return "BEAR", detail
-        return "SIDEWAYS", detail
-    except Exception:
-        return "SIDEWAYS", "NIFTY check failed"
-
-
-def evaluate_trap(symbol: str, target_date) -> tuple[str, dict | None]:
-    try:
-        ticker = f"{symbol}.NS"
-        ddf = normalize_df(yf.download(ticker, period="1mo", interval="1d", progress=False, auto_adjust=True))
-        idf = normalize_df(yf.download(ticker, period="20d", interval="15m", progress=False, auto_adjust=True))
-        if ddf.empty or idf.empty or len(ddf) < 3:
-            return "error", None
-
-        prev_daily = ddf[[d.date() < target_date for d in ddf.index]]
-        if prev_daily.empty:
-            return "error", None
-        prev_h = float(prev_daily.iloc[-1]["High"])
-        prev_l = float(prev_daily.iloc[-1]["Low"])
-
-        idf = to_ist_index(idf)
-        today_bars = idf[[d.date() == target_date for d in idf.index]]
-        if today_bars.empty:
-            return "error", None
-
-        fb = today_bars.iloc[0]
-        if fb.name.hour != 9 or fb.name.minute != 15:
-            return "skip", None
-
-        o, h, l, c, v = float(fb["Open"]), float(fb["High"]), float(fb["Low"]), float(fb["Close"]), float(fb["Volume"])
-        br = h - l
-        if br <= 0 or c <= 0:
-            return "skip", None
-
-        prior_fb_vols = []
-        for d, grp in idf.groupby(idf.index.date):
-            if d >= target_date or grp.empty:
-                continue
-            g0 = grp.iloc[0]
-            if g0.name.hour == 9 and g0.name.minute == 15:
-                prior_fb_vols.append(float(g0["Volume"]))
-        avg_fb_vol = (sum(prior_fb_vols[-10:]) / len(prior_fb_vols[-10:])) if len(prior_fb_vols) >= 3 else 0.0
-        rvol = (v / avg_fb_vol) if avg_fb_vol > 0 else 0.0
-
-        body_pct = (abs(c - o) / br) * 100.0
-        side = None
-        wick_pct = 0.0
-        sl = risk = level_swept = 0.0
-
-        if l < prev_l and c > prev_l and c > o:
-            side = "CE"
-            wick_pct = ((min(o, c) - l) / br) * 100.0
-            sl = l
-            risk = c - l
-            level_swept = prev_l
-        elif h > prev_h and c < prev_h and c < o:
-            side = "PE"
-            wick_pct = ((h - max(o, c)) / br) * 100.0
-            sl = h
-            risk = h - c
-            level_swept = prev_h
-
-        if not side:
-            return "skip", None
-
-        risk_pct = (risk / c) * 100.0
-        if not (0.25 <= risk_pct <= 2.50):
-            return "skip", None
-
-        score = int(min(100, wick_pct + (rvol * 15) + body_pct * 0.3))
-        t1 = (c + 1.5 * risk) if side == "CE" else (c - 1.5 * risk)
-        t2 = (c + 2.5 * risk) if side == "CE" else (c - 2.5 * risk)
-
-        return "ok", {
-            "symbol": symbol,
-            "side": side,
-            "entry": round(c, 2),
-            "sl": round(sl, 2),
-            "t1": round(t1, 2),
-            "t2": round(t2, 2),
-            "level": round(level_swept, 2),
-            "risk_pct": round(risk_pct, 2),
-            "wick_pct": round(wick_pct, 0),
-            "rvol": round(rvol, 2),
-            "score": score,
-            "strike": suggest_atm_strike(c),
-            "opt_sl": round(risk * 0.55, 2),
-            "opt_t1": round(1.5 * risk * 0.55, 2),
-            "opt_t2": round(2.5 * risk * 0.55, 2),
-            "live_ltp": round(float(today_bars.iloc[-1]["Close"]), 2),
-        }
-    except Exception:
-        return "error", None
-
-
-def send_telegram(message: str) -> None:
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
-    if not token or not chat_id:
-        print(message)
-        return
-    url = "https://" + f"api.telegram.org/bot{token}/sendMessage"
-    resp = requests.post(url, json={"chat_id": chat_id, "text": message, "parse_mode": "Markdown"}, timeout=20)
-    resp.raise_for_status()
-
-
-def main() -> None:
-    now_ist = datetime.now(IST)
-    target_date = now_ist.date()
-
-    probe = normalize_df(yf.download("^NSEI", period="10d", interval="15m", progress=False, auto_adjust=True))
-    if not probe.empty:
-        probe = to_ist_index(probe)
-        latest_session = max(d.date() for d in probe.index)
-        if target_date not in set(d.date() for d in probe.index):
-            target_date = latest_session
-
-    regime, regime_detail = get_nifty_regime(target_date)
-    expiry_month = get_expiry_month()
-
-    ce_traps = []
-    pe_traps = []
-    ok_cnt = err_cnt = 0
-
-    for sym in FNO_SYMBOLS:
-        st, payload = evaluate_trap(sym, target_date)
-        if st == "ok" and isinstance(payload, dict):
-            ok_cnt += 1
-            if payload["side"] == "CE":
-                ce_traps.append(payload)
-            else:
-                pe_traps.append(payload)
-        elif st == "skip":
-            ok_cnt += 1
-        else:
-            err_cnt += 1
-
-    ce_traps.sort(key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
-    pe_traps.sort(key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
-
-    ce_clean = [t for t in ce_traps if not has_upcoming_earnings(t["symbol"], days_ahead=3)]
-    pe_clean = [t for t in pe_traps if not has_upcoming_earnings(t["symbol"], days_ahead=3)]
-
-    d_label = target_date.strftime("%d %b %Y")
-    health = f"🔎 *Scanned:* {ok_cnt}/{len(FNO_SYMBOLS)} OK" + (f" ({err_cnt} failed)" if err_cnt else "")
-    reg_badge = "🟢 BULL" if regime == "BULL" else ("🔴 BEAR" if regime == "BEAR" else "⚪ SIDEWAYS")
-
-    if regime == "SIDEWAYS":
-        lines = [
-            f"🎯 *Mohit v7 Regime Trap ({d_label})*",
-            f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n",
-            "🛡️ *Aaj NO REAL TRADE* (Sideways chop se bachao — 2Y data: -48.76R saved!)\n",
-        ]
-        all_clean = sorted(ce_clean + pe_clean, key=lambda x: (x["score"], -x["risk_pct"]), reverse=True)
-        if all_clean:
-            w = all_clean[0]
-            lines.append(
-                f"👀 *Paper / Watchlist Only:* {w['symbol']} {expiry_month} {w['strike']} {w['side']}\n"
-                f"• Level Swept: ₹{w['level']} | 9:30 Entry: ₹{w['entry']} | SL: ₹{w['sl']}\n"
-                f"• T1: ₹{w['t1']} | T2: ₹{w['t2']} | Score: {w['score']}/100"
-            )
-        lines.append(f"\n{health}")
-        send_telegram("\n".join(lines))
-        return
-
-    pool = ce_clean if regime == "BULL" else pe_clean
-    side_name = "CE PDL Sweep" if regime == "BULL" else "PE PDH Sweep"
-
-    if not pool:
-        send_telegram(
-            f"🎯 *Mohit v7 Regime Trap ({d_label})*\n"
-            f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n\n"
-            f"Aaj koi clean *{side_name}* trap nahi mila (`No Trade`).\n\n{health}"
+        from fyers_apiv3 import fyersModel
+        fyers = fyersModel.FyersModel(
+            client_id=FYERS_APP_ID,
+            is_async=False,
+            token=FYERS_ACCESS_TOKEN,
+            log_path=""
         )
-        return
+        fyers_sym = f"NSE:{sym}-EQ"
+        base_resp = fyers.optionchain(data={
+            "symbol": fyers_sym,
+            "strikecount": 3,
+            "timestamp": "",
+            "greeks": "1"
+        })
+        if not isinstance(base_resp, dict) or base_resp.get("s") != "ok":
+            return None, f"FYERS error: {base_resp.get('message', 'token expired?')}"
 
-    best = pool[0]
-    swept_label = "PDL" if best["side"] == "CE" else "PDH"
-    reclaim_label = "Green Reclaim" if best["side"] == "CE" else "Red Reclaim"
-    sl_label = "15m Low" if best["side"] == "CE" else "15m High"
+        data = base_resp.get("data", {})
+        expiries = data.get("expiryData", [])
+        chosen_exp_date = ""
+        chosen_ts = ""
+        for e in expiries:
+            try:
+                ed = dt.datetime.strptime(e.get("date", ""), "%d-%m-%Y").date()
+                if (ed - today_ist).days >= 5:
+                    chosen_exp_date = e.get("date", "")
+                    chosen_ts = str(e.get("expiry", ""))
+                    break
+            except Exception:
+                continue
 
-    lines = [
-        f"🎯 *Mohit v7 — BEST TRADE ({d_label})*",
-        f"🧭 *Market Mode:* {reg_badge} — {regime_detail}\n",
-        f"🥇 *{best['symbol']} {expiry_month} {best['strike']} {best['side']}* ({side_name})",
-        f"• Swept {swept_label}: ₹{best['level']} → 15m {reclaim_label}",
-        f"• Entry (9:30 Close): ₹{best['entry']} _(LTP now: ₹{best['live_ltp']})_",
-        f"• Stop-Loss ({sl_label}): ₹{best['sl']} ({best['risk_pct']}% risk)",
-        f"• T1 (1.5R): ₹{best['t1']} | *T2 (2.5R Main): ₹{best['t2']}*",
-        f"• Est. Option (~0.55Δ): SL -₹{best['opt_sl']} | T1 +₹{best['opt_t1']} | T2 +₹{best['opt_t2']}",
-        f"• Wick: {int(best['wick_pct'])}% | RVol: {best['rvol']}x | Score: {best['score']}/100\n",
-    ]
+        if chosen_ts and expiries and chosen_ts != str(expiries[0].get("expiry", "")):
+            r2 = fyers.optionchain(data={
+                "symbol": fyers_sym,
+                "strikecount": 3,
+                "timestamp": chosen_ts,
+                "greeks": "1"
+            })
+            if isinstance(r2, dict) and r2.get("s") == "ok":
+                data = r2.get("data", data)
+        elif expiries and not chosen_exp_date:
+            chosen_exp_date = expiries[0].get("date", "")
 
-    if len(pool) > 1:
-        others = ", ".join(f"{t['symbol']} ({t['score']})" for t in pool[1:4])
-        lines.append(f"📋 *Next {best['side']} Traps:* {others}")
+        chain = data.get("optionsChain", [])
+        live_spot = spot_price
+        for row in chain:
+            if row.get("strike_price") == -1 and row.get("ltp"):
+                live_spot = float(row["ltp"])
+                break
 
-    lines.append(f"\n{health}")
-    lines.append("⚠️ *Rules:* Live candle confirm, max 1% risk (1 lot), hard exit by *3:15 PM IST*.")
-    send_telegram("\n".join(lines))
+        opts = [r for r in chain if r.get("option_type") == side and r.get("strike_price", -1) > 0]
+        if not opts:
+            return None, "No option strikes returned"
 
+        opts_sorted = sorted(opts, key=lambda r: float(r["strike_price"]))
+        atm = min(opts_sorted, key=lambda r: abs(float(r["strike_price"]) - live_spot))
+        atm_idx = opts_sorted.index(atm)
 
-if __name__ == "__main__":
-    main()
-    
+        itm = None
+        if side == "CE" and atm_idx > 0:
+            itm = opts_sorted[atm_idx - 1]
+        elif side == "PE" and atm_idx < len(opts_sorted) - 1:
+            itm = opts_sorted[atm_idx + 1]
+
+        def fmt_opt(row):
+            if not row:
+                return None
+            ltp = float(row.get("ltp") or 0)
+            bid = float(row.get("bid") or 0)
+            ask = float(row.get("ask") or 0)
+            oi = int(row.get("oi") or 0)
+            g = row.get("greeks") or {}
+            delta = float(g.get("delta") or (0.50 if row is atm else 0.65))
+            iv = float(g.get("iv") or 0)
+            spread = (ask - bid) if (ask > 0 and bid > 0) else 0.0
+            opt_sl = max(0.05, ltp - abs(delta) * (live_spot * SL_PCT)) if ltp > 0 else 0
+            opt_tgt = (ltp + abs(delta) * (live_spot * TGT_PCT)) if ltp > 0 else 0
+            return {
+                "symbol": row.get("symbol", ""),
+                "strike": row.get("strike_price"),
+                "ltp": ltp,
+                "bid": bid,
+                "ask": ask,
+                "spread": spread,
+                "oi": oi,
+                "delta": delta,
+                "iv": iv,
+                "opt_sl": opt_sl,
+                "opt_tgt": opt_tgt,
+            }
+
+        return {
+            "expiry": chosen_exp_date,
+            "live_spot": live_spot,
+            "atm": fmt_opt(atm),
+            "itm": fmt_opt(itm),
+        }, ""
+    except Exception as e:
+        return None, f"FYERS exception: {str(e)[:80]}"
+
+def scan_symbol(sym, today_ist):
+    try:
+        df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
+        if df is None or df.empty or len(df) < 30:
+            return None, False
+        if isinstance(df.columns, pd.MultiIndex):
+            df.columns = df.columns.get_level_values(0)
+        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
+        if df.index.tz is None:
+            df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
+        else:
+            df.index = df.index.tz_convert("Asia/Kolkata")
+
+        df["Date"] = df.index.date
+        df["HM"] = df.index.strftime("%H:%M")
+
+        today_df = df[df["Date"] == today_ist]
+        if today_df.empty:
+            return None, True
+
+        now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+        completed = today_df[today_df.index <= (now_ist - dt.timedelta(minutes=15))]
+        bar = today_df.iloc[-1] if completed.empty else completed.iloc[-1]
+
+        hm = bar["HM"]
+        if hm < "09:15" or hm > "11:15":
+            return None, True
+
+        op, hi, lo, cl, vol = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"]), float(bar["Volume"])
+        rng = hi - lo
+        if op <= 0 or rng <= 0:
+            return None, True
+
+        rng_pct = rng / op
+        body_pct = abs(cl - op) / rng
+        if rng_pct < MIN_RANGE_PCT or body_pct < MIN_BODY_PCT:
+            return None, True
+
+        prior = df[(df["Date"] < today_ist) & (df["HM"] == hm)].tail(10)
+        if len(prior) < 3 or prior["Volume"].mean() <= 0:
+            return None, True
+
+        avg_vol = float(prior["Volume"].mean())
+        rvol = vol / avg_vol
+        if rvol < MIN_RVOL:
+            return None, True
+
+        side = "CE" if cl > op else "PE"
+        return {
+            "sym": sym,
+            "side": side,
+            "hm": hm,
+            "entry": cl,
+            "sl": cl * (1.0 - SL_PCT) if side == "CE" else cl * (1.0 + SL_PCT),
+            "tgt": cl * (1.0 + TGT_PCT) if side == "CE" else cl * (1.0 - TGT_PCT),
+            "rng_pct": rng_pct * 100.0,
+            "body_pct": body_pct * 100.0,
+            "rvol": rvol,
+        }, True
+    except Exception:
+        return None, False
+
+def main():
+    now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
+    today_ist = now_ist.date()
+    exp_lbl = get_expiry_label(today_ist)
+
+    matches = []
+    ok_cnt = 0
+    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
+        futs = [ex.submit(scan_symbol, s, today_ist) for s in FO_SYMBOLS]
+        for f in as_completed(futs):
+            res, ok = f.result()
+            if ok:
+                ok_cnt += 1
+            if res is not None:
+                matches.append(res)
+
+    failed = len(FO_SYMBOLS) - ok_cnt
+    time_str = now_ist.strftime("%d %b %Y, %H:%M IST")
+
+    if not matches:
+        msg = (
+            f"Mohit v8 Chalti-Train ({time_str})\n"
+            f"No Top-1 burst candle matched (Range>=0.7%, Body>=60%, RVol>=2x)\n"
+            f"Next scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS
