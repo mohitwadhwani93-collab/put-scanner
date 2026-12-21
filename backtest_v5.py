@@ -6,7 +6,7 @@ warnings.filterwarnings("ignore")
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-MAX_WORKERS = 12
+MAX_WORKERS, SL_PCT, TGT_PCT = 12, 0.010, 0.030
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -44,23 +44,38 @@ def send_tg(text):
     except Exception as e:
         print("TG err:", e)
 
-def sim(af, entry, side, sl_pct, rr=3.0):
-    sl = entry*(1-sl_pct) if side=="CE" else entry*(1+sl_pct)
-    tgt = entry*(1+sl_pct*rr) if side=="CE" else entry*(1-sl_pct*rr)
-    risk = entry*sl_pct
+def load_nifty_dir():
+    ndir = {}
+    try:
+        df = yf.download("^NSEI", period="60d", interval="15m", progress=False, auto_adjust=False)
+        if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
+        df = df[["Open","Close"]].dropna().copy()
+        df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
+        df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
+        for d, g in df.groupby("Date"):
+            do = float(g.iloc[0]["Open"])
+            for _, r in g.iterrows():
+                ndir[(d, r["HM"])] = 1 if float(r["Close"]) >= do else -1
+    except Exception:
+        pass
+    return ndir
+
+def sim(af, entry, side):
+    sl = entry*(1-SL_PCT) if side=="CE" else entry*(1+SL_PCT)
+    tgt = entry*(1+TGT_PCT) if side=="CE" else entry*(1-TGT_PCT)
+    risk = entry*SL_PCT
     for _, r in af.iterrows():
         hi, lo = float(r["High"]), float(r["Low"])
         if side=="CE":
             if lo <= sl: return -1.0
-            if hi >= tgt: return rr
+            if hi >= tgt: return TGT_PCT/SL_PCT
         else:
             if hi >= sl: return -1.0
-            if lo <= tgt: return rr
+            if lo <= tgt: return TGT_PCT/SL_PCT
     if len(af) == 0: return 0.0
     cl = float(af.iloc[-1]["Close"])
     return ((cl-entry) if side=="CE" else (entry-cl))/risk
-
-def scan_sym(sym):
+def scan_sym(sym, ndir):
     try:
         df = yf.download(f"{sym}.NS", period="60d", interval="15m", progress=False, auto_adjust=False)
         if df is None or df.empty or len(df) < 120: return [], False
@@ -78,7 +93,12 @@ def scan_sym(sym):
             if len(tdf) < 4: continue
             di = daily.loc[d]
             if pd.notna(di["pr"]) and pd.notna(di["a5"]) and di["pr"] < di["a5"]:
-                eod = tdf[tdf["HM"] <= "15:00"]
+                tight_nr = di["pr"] < 0.85 * di["a5"]
+                eod = tdf[tdf["HM"] <= "15:00"].copy()
+                if len(eod) < 2: continue
+                tp = (eod["High"] + eod["Low"] + eod["Close"]) / 3.0
+                cv = eod["Volume"].cumsum()
+                eod["VWAP"] = (tp * eod["Volume"]).cumsum() / cv.replace(0, float("nan"))
                 for i in range(1, len(eod)):
                     b = eod.iloc[i]; hm = b["HM"]
                     if hm < "09:15" or hm > "11:15": continue
@@ -94,49 +114,54 @@ def scan_sym(sym):
                     side = "CE" if cl > op else "PE"
                     pt = eod.iloc[:i]
                     if not ((cl > float(pt["High"].max())) if side=="CE" else (cl < float(pt["Low"].min()))): continue
-                    af = eod.iloc[i+1:]
-                    out.append({"d":d,"m":d.strftime("%m"),"hm":hm,"rvol":rvol,
-                                "r10":sim(af,cl,side,0.010,3.0),"r12":sim(af,cl,side,0.0125,3.0),"r15":sim(af,cl,side,0.015,3.0)})
+                    wick_ok = ((hi - cl)/rng <= 0.25) if side=="CE" else ((cl - lo)/rng <= 0.25)
+                    vw = float(b["VWAP"]) if pd.notna(b["VWAP"]) else cl
+                    vwap_ok = (cl > vw) if side=="CE" else (cl < vw)
+                    nd = ndir.get((d, hm), 0)
+                    nifty_ok = (nd == 0) or (nd == 1 if side=="CE" else nd == -1)
+                    out.append({"d":d,"m":d.strftime("%m"),"hm":hm,"rvol":rvol,"r":sim(eod.iloc[i+1:],cl,side),
+                                "wick":wick_ok,"vwap":vwap_ok,"nifty":nifty_ok,"tnr":bool(tight_nr)})
             for _, r in tdf.iterrows():
                 slot_v.setdefault(r["HM"], []).append(float(r["Volume"]))
         return out, True
     except Exception:
         return [], False
 
-def stats(label, cands, dates, rkey="r10"):
+def stats(label, cands, dates):
     by_d = {}
     for c in cands: by_d.setdefault(c["d"], []).append(c)
-    vals, by_m, cur, ml = [], {}, 0, 0
+    vals, by_m, cur, ml, losses = [], {}, 0, 0, 0
     for d in dates:
         cs = by_d.get(d)
         if not cs: continue
         cs.sort(key=lambda x: (x["hm"], -x["rvol"]))
-        t = cs[0]; v = t[rkey]
+        t = cs[0]; v = t["r"]
         vals.append(v); by_m.setdefault(t["m"], []).append(v)
-        cur = (cur+1) if v < 0 else 0; ml = max(ml, cur)
+        if v < 0: losses += 1; cur += 1; ml = max(ml, cur)
+        else: cur = 0
     n = len(vals)
     if n == 0: return f"{label}\n  0T"
     wr = sum(1 for v in vals if v > 0)/n*100
     gp, gl = sum(v for v in vals if v > 0), abs(sum(v for v in vals if v < 0))
     pf = gp/gl if gl > 0 else 9.99
     mt = " | ".join(f"{m}:{sum(vs):+.1f}R" for m, vs in sorted(by_m.items()))
-    return f"{label}\n  {n}T({n}/{len(dates)}d) WR:{wr:.1f}% Net:{sum(vals):+.2f}R PF:{pf:.2f} MaxL:{ml}\n  Mo: {mt}"
+    return f"{label}\n  {n}T L:{losses} WR:{wr:.1f}% Net:{sum(vals):+.2f}R PF:{pf:.2f} MaxL:{ml}\n  Mo: {mt}"
 
 def main():
+    ndir = load_nifty_dir()
     all_c, ok = [], 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for f in as_completed([ex.submit(scan_sym, s) for s in FO_SYMBOLS]):
+        for f in as_completed([ex.submit(scan_sym, s, ndir) for s in FO_SYMBOLS]):
             cs, g = f.result(); ok += int(g); all_c.extend(cs)
     dates = sorted({c["d"] for c in all_c})
     lines = [
-        f"v8.2 Anti-Fakeout 60D | {dates[0]}..{dates[-1]} ({len(dates)}d) | {ok}/{len(FO_SYMBOLS)} OK",
+        f"v8.2 Quality-Filter 60D | {dates[0]}..{dates[-1]} ({len(dates)}d) | {ok}/{len(FO_SYMBOLS)} OK",
         "------------------------",
-        stats("A) v8.2 Base (09:30+, RV>=3, SL 1.0%)", all_c, dates, "r10"),
-        stats("B) ORB-30 (09:45+, RV>=3, SL 1.0%)", [c for c in all_c if c["hm"] >= "09:45"], dates, "r10"),
-        stats("C) Higher RVol (09:30+, RV>=5, SL 1.0%)", [c for c in all_c if c["rvol"] >= 5.0], dates, "r10"),
-        stats("D) Wider SL 1.25% (1:3 RR)", all_c, dates, "r12"),
-        stats("E) Wider SL 1.50% (1:3 RR)", all_c, dates, "r15"),
-        stats("F) ORB-30 + RV>=5 (SL 1.0%)", [c for c in all_c if c["hm"] >= "09:45" and c["rvol"] >= 5.0], dates, "r10"),
+        stats("A) v8.2 Base", all_c, dates),
+        stats("B) + Close Top/Bot 25% (No Wick)", [c for c in all_c if c["wick"]], dates),
+        stats("C) + VWAP Alignment", [c for c in all_c if c["vwap"]], dates),
+        stats("D) + NIFTY Intraday Align", [c for c in all_c if c["nifty"]], dates),
+        stats("E) + Tighter NR (<0.85x Avg5)", [c for c in all_c if c["tnr"]], dates),
     ]
     send_tg("\n\n".join(lines[:1]) + "\n" + lines[1] + "\n\n" + "\n\n".join(lines[2:]))
 
