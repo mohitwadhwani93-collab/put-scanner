@@ -1,7 +1,5 @@
 import os
-import time
 import warnings
-import datetime as dt
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import pandas as pd
 import requests
@@ -11,15 +9,9 @@ warnings.filterwarnings("ignore")
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "").strip()
-FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "").strip()
-
-MAX_WORKERS = 12
-MIN_RANGE_PCT = 0.007
-MIN_BODY_PCT = 0.60
-MIN_RVOL = 2.0
-SL_PCT = 0.010
-TGT_PCT = 0.020
+SL_PCT, TGT_PCT = 0.010, 0.020
+WIN_1130 = {"09:15","09:30","09:45","10:00","10:15","10:30","10:45","11:00","11:15"}
+WIN_1015 = {"09:15","09:30","09:45","10:00"}
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -50,9 +42,9 @@ FO_SYMBOLS = [
     "GODFRYPHLP","KPRMILL","APARINDS","ABBOTINDIA","3MINDIA","GLAXO"
 ]
 
-def send_telegram(text):
+def send_tg(text):
     if not TG_TOKEN or not TG_CHAT_ID:
-        print("\n[TELEGRAM OUTPUT]\n" + text)
+        print(text)
         return
     url = "https://" + f"api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
@@ -60,154 +52,109 @@ def send_telegram(text):
     except Exception as e:
         print("TG error:", e)
 
-def get_expiry_label(today_ist):
-    y, m = today_ist.year, today_ist.month
-    nm = dt.date(y + 1, 1, 1) if m == 12 else dt.date(y, m + 1, 1)
-    ld = nm - dt.timedelta(days=1)
-    exp = ld - dt.timedelta(days=(ld.weekday() - 1) % 7)
-    if (exp - today_ist).days < 5:
-        am = dt.date(nm.year + 1, 1, 1) if nm.month == 12 else dt.date(nm.year, nm.month + 1, 1)
-        return am.strftime("%b").upper() if am != nm else nm.strftime("%b").upper()
-    return today_ist.strftime("%b").upper()
-
-def get_strike_step(p):
-    return 2.5 if p < 100 else 5 if p < 250 else 10 if p < 500 else 20 if p < 1000 else 50 if p < 2500 else 100 if p < 5000 else 200
-
-def round_atm_strike(p):
-    s = get_strike_step(p)
-    v = round(p / s) * s
-    return int(v) if s >= 5 else v
-def fetch_fyers_option_details(sym, side, spot_price, today_ist):
-    if not FYERS_APP_ID or not FYERS_ACCESS_TOKEN:
-        return None, "FYERS token pending"
+def fetch(sym):
     try:
-        from fyers_apiv3 import fyersModel
-        fyers = fyersModel.FyersModel(client_id=FYERS_APP_ID, is_async=False, token=FYERS_ACCESS_TOKEN, log_path="")
-        fyers_sym = f"NSE:{sym}-EQ"
-        base_resp = fyers.optionchain(data={"symbol": fyers_sym, "strikecount": 3, "timestamp": "", "greeks": "1"})
-        if not isinstance(base_resp, dict) or base_resp.get("s") != "ok":
-            return None, f"FYERS error: {base_resp.get('message', 'token expired?')}"
-
-        data = base_resp.get("data", {})
-        expiries = data.get("expiryData", [])
-        chosen_exp, chosen_ts = "", ""
-        for e in expiries:
-            try:
-                ed = dt.datetime.strptime(e.get("date", ""), "%d-%m-%Y").date()
-                if (ed - today_ist).days >= 5:
-                    chosen_exp, chosen_ts = e.get("date", ""), str(e.get("expiry", ""))
-                    break
-            except Exception:
-                continue
-
-        if chosen_ts and expiries and chosen_ts != str(expiries[0].get("expiry", "")):
-            r2 = fyers.optionchain(data={"symbol": fyers_sym, "strikecount": 3, "timestamp": chosen_ts, "greeks": "1"})
-            if isinstance(r2, dict) and r2.get("s") == "ok":
-                data = r2.get("data", data)
-        elif expiries and not chosen_exp:
-            chosen_exp = expiries[0].get("date", "")
-
-        chain = data.get("optionsChain", [])
-        live_spot = next((float(r["ltp"]) for r in chain if r.get("strike_price") == -1 and r.get("ltp")), spot_price)
-        opts = sorted([r for r in chain if r.get("option_type") == side and r.get("strike_price", -1) > 0], key=lambda r: float(r["strike_price"]))
-        if not opts:
-            return None, "No option strikes returned"
-
-        atm = min(opts, key=lambda r: abs(float(r["strike_price"]) - live_spot))
-        idx = opts.index(atm)
-        itm = opts[idx - 1] if (side == "CE" and idx > 0) else (opts[idx + 1] if (side == "PE" and idx < len(opts) - 1) else None)
-
-        def fmt(r):
-            if not r: return None
-            ltp, bid, ask = float(r.get("ltp") or 0), float(r.get("bid") or 0), float(r.get("ask") or 0)
-            g = r.get("greeks") or {}
-            delta = float(g.get("delta") or (0.50 if r is atm else 0.65))
-            return {
-                "symbol": r.get("symbol", ""), "ltp": ltp, "bid": bid, "ask": ask,
-                "spread": (ask - bid) if (ask > 0 and bid > 0) else 0.0,
-                "oi": int(r.get("oi") or 0), "delta": delta, "iv": float(g.get("iv") or 0),
-                "opt_sl": max(0.05, ltp - abs(delta) * live_spot * SL_PCT) if ltp > 0 else 0,
-                "opt_tgt": (ltp + abs(delta) * live_spot * TGT_PCT) if ltp > 0 else 0,
-            }
-        return {"expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
-    except Exception as e:
-        return None, f"FYERS error: {str(e)[:80]}"
-def scan_symbol(sym, today_ist):
-    try:
-        df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
-        if df is None or df.empty or len(df) < 30:
-            return None, False
+        df = yf.download(f"{sym}.NS", period="60d", interval="15m", progress=False, auto_adjust=False)
+        if df is None or df.empty or len(df) < 60:
+            return sym, None
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
-        df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
+        df = df[["Open","High","Low","Close","Volume"]].dropna().copy()
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
         df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
-
-        tdf = df[df["Date"] == today_ist]
-        if tdf.empty:
-            return None, True
-        now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
-        done = tdf[tdf.index <= (now_ist - dt.timedelta(minutes=15))]
-        bar = tdf.iloc[-1] if done.empty else done.iloc[-1]
-
-        hm = bar["HM"]
-        if hm < "09:15" or hm > "11:15":
-            return None, True
-        op, hi, lo, cl, vol = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"]), float(bar["Volume"])
-        rng = hi - lo
-        if op <= 0 or rng <= 0 or (rng / op) < MIN_RANGE_PCT or (abs(cl - op) / rng) < MIN_BODY_PCT:
-            return None, True
-        prior = df[(df["Date"] < today_ist) & (df["HM"] == hm)].tail(10)
-        if len(prior) < 3 or prior["Volume"].mean() <= 0:
-            return None, True
-        rvol = vol / float(prior["Volume"].mean())
-        if rvol < MIN_RVOL:
-            return None, True
-        side = "CE" if cl > op else "PE"
-        return {
-            "sym": sym, "side": side, "hm": hm, "entry": cl,
-            "sl": cl * (1 - SL_PCT) if side == "CE" else cl * (1 + SL_PCT),
-            "tgt": cl * (1 + TGT_PCT) if side == "CE" else cl * (1 - TGT_PCT),
-            "rng_pct": (rng / op) * 100, "body_pct": (abs(cl - op) / rng) * 100, "rvol": rvol,
-        }, True
+        return sym, df
     except Exception:
-        return None, False
+        return sym, None
+
+def sim(ba, side, entry):
+    if ba.empty: return 0.0, "SKIP"
+    sd = entry * SL_PCT
+    sl = entry - sd if side == "CE" else entry + sd
+    tgt = entry + entry * TGT_PCT if side == "CE" else entry - entry * TGT_PCT
+    for _, r in ba.iterrows():
+        hi, lo = float(r["High"]), float(r["Low"])
+        if (lo <= sl) if side == "CE" else (hi >= sl): return -1.0, "SL"
+        if (hi >= tgt) if side == "CE" else (lo <= tgt): return 2.0, "TGT"
+    ex = float(ba["Close"].iloc[-1])
+    return ((ex - entry) if side == "CE" else (entry - ex)) / sd, "EOD"
+
+def summ(name, tr, nd):
+    if not tr: return f"{name}: 0T"
+    df = pd.DataFrame(tr)
+    n, wr, net = len(df), 100*(df["r"] > 0).mean(), df["r"].sum()
+    gp, gl = df.loc[df["r"] > 0, "r"].sum(), abs(df.loc[df["r"] <= 0, "r"].sum())
+    pf = gp / gl if gl > 0 else 99.9
+    ml = cl = 0
+    for r in df["r"]:
+        cl = cl + 1 if r <= 0 else 0
+        ml = max(ml, cl)
+    outs = " ".join(f"{k}:{v}" for k, v in df["o"].value_counts().items())
+    return f"{name}\n  {n}T ({df['d'].nunique()}/{nd}d) WR:{wr:.1f}% Net:{net:+.2f}R PF:{pf:.2f} MaxL:{ml} | {outs}"
 
 def main():
-    now_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30)))
-    today_ist = now_ist.date()
-    exp_lbl = get_expiry_label(today_ist)
-    matches, ok_cnt = [], 0
-    with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        for f in as_completed([ex.submit(scan_symbol, s, today_ist) for s in FO_SYMBOLS]):
-            res, ok = f.result()
-            ok_cnt += int(ok)
-            if res: matches.append(res)
-    failed = len(FO_SYMBOLS) - ok_cnt
-    ts = now_ist.strftime("%d %b %Y, %H:%M IST")
-    if not matches:
-        send_telegram(f"Mohit v8 Chalti-Train ({ts})\nNo Top-1 burst matched\nNext scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)")
-        return
-    matches.sort(key=lambda x: x["rvol"], reverse=True)
-    top = matches[0]
-    fd, ferr = fetch_fyers_option_details(top["sym"], top["side"], top["entry"], today_ist)
-    if fd and fd.get("atm"):
-        a, itm = fd["atm"], fd.get("itm")
-        opt_txt = f"ATM: {a['symbol']} (Exp {fd.get('expiry') or exp_lbl})\n  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n  OI: {a['oi']:,} | Delta: {a['delta']:.2f} | IV: {a['iv']:.1f}%\n  Est Opt SL: ₹{a['opt_sl']:.2f} | Est Opt TGT: ₹{a['opt_tgt']:.2f}"
-        if itm:
-            opt_txt += f"\nAlt 1-ITM: {itm['symbol']}\n  LTP: ₹{itm['ltp']:.2f} | OI: {itm['oi']:,} | Delta: {itm['delta']:.2f}\n  Est Opt SL: ₹{itm['opt_sl']:.2f} | Est Opt TGT: ₹{itm['opt_tgt']:.2f}"
-    else:
-        st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
-        ir = (sk - st) if top["side"] == "CE" else (sk + st)
-        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-ITM):  {top['sym']} {exp_lbl} {int(ir) if st >= 5 else ir} {top['side']}\nFYERS Note:   {ferr} (live LTP app me check karein)"
-    send_telegram(
-        f"Mohit v8 Chalti-Train | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
-        f"{opt_txt}\n------------------------\n"
-        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+2%)\n"
-        f"RR: Strict 1:2 | Hard Exit: 3:15 PM IST\n"
-        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x\n"
-        f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
+    data = {}
+    with ThreadPoolExecutor(max_workers=12) as ex:
+        for sym, df in (f.result() for f in as_completed([ex.submit(fetch, s) for s in FO_SYMBOLS])):
+            if df is not None: data[sym] = df
+    dates = sorted({d for df in data.values() for d in df["Date"].unique()})[10:]
+    keys = ["base", "dayhl", "early", "rng10", "hl_rv3"]
+    cands = {k: {} for k in keys}
+
+    for sym, df in data.items():
+        savg = df.groupby(["HM","Date"])["Volume"].first().groupby(level=0).apply(lambda s: s.rolling(10).mean().shift(1))
+        if isinstance(savg.index, pd.MultiIndex) and savg.index.nlevels == 3:
+            savg.index = savg.index.droplevel(0)
+        for d in dates:
+            db = df[df["Date"] == d]
+            if len(db) < 6: continue
+            got = {k: False for k in keys}
+            for bi in range(1, len(db) - 2):
+                b = db.iloc[bi]
+                hm = b["HM"]
+                if hm not in WIN_1130: continue
+                op, hi, lo, cl, vol = float(b["Open"]), float(b["High"]), float(b["Low"]), float(b["Close"]), float(b["Volume"])
+                rng = hi - lo
+                if op <= 0 or rng <= 0 or (rng / op) < 0.007 or (abs(cl - op) / rng) < 0.60: continue
+                av = float(savg.loc[(hm, d)]) if ((hm, d) in savg.index and pd.notna(savg.loc[(hm, d)]) and savg.loc[(hm, d)] > 0) else 0.0
+                rvol = vol / av if av > 0 else 1.0
+                if rvol < 2.0: continue
+                side = "CE" if cl > op else "PE"
+                prior = db.iloc[:bi]
+                day_hl_ok = (cl > float(prior["High"].max())) if side == "CE" else (cl < float(prior["Low"].min()))
+                rec = (hm, -rvol, sym, side, cl, db.iloc[bi+1:])
+                conds = {
+                    "base": True,
+                    "dayhl": day_hl_ok,
+                    "early": hm in WIN_1015,
+                    "rng10": (rng / op) >= 0.010,
+                    "hl_rv3": day_hl_ok and rvol >= 3.0,
+                }
+                for k, ok in conds.items():
+                    if ok and not got[k]:
+                        cands[k].setdefault(d, []).append(rec)
+                        got[k] = True
+
+    res = {}
+    for k in keys:
+        res[k] = []
+        for d in dates:
+            if d in cands[k]:
+                cands[k][d].sort(key=lambda x: (x[0], x[1]))
+                _, _, sym, side, cl, ba = cands[k][d][0]
+                r, o = sim(ba, side, cl)
+                res[k].append({"d": d, "r": r, "o": o})
+
+    msg = (
+        f"v8 Trap-Filter Backtest (60D 15m)\n"
+        f"{dates[0]} to {dates[-1]} ({len(dates)}d) | {len(data)}/{len(FO_SYMBOLS)} OK\n"
+        f"Fixed 1% SL / 2% TGT (1:2 RR)\n------------------------\n"
+        + summ("A) Base v8 (9:15-11:30)", res["base"], len(dates)) + "\n\n"
+        + summ("B) v8 + Day High/Low Break", res["dayhl"], len(dates)) + "\n\n"
+        + summ("C) v8 Early (9:15-10:15)", res["early"], len(dates)) + "\n\n"
+        + summ("D) v8 + Range >= 1.0%", res["rng10"], len(dates)) + "\n\n"
+        + summ("E) Day H/L + RVol >= 3.0x", res["hl_rv3"], len(dates))
     )
+    send_tg(msg)
 
 if __name__ == "__main__":
     main()
