@@ -1,24 +1,13 @@
-import os
-import warnings
-import datetime as dt
+import os, warnings, datetime as dt
 from concurrent.futures import ThreadPoolExecutor, as_completed
-
-import pandas as pd
-import requests
-import yfinance as yf
+import pandas as pd, requests, yfinance as yf
 
 warnings.filterwarnings("ignore")
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-
 MAX_WORKERS = 12
-MIN_RANGE_PCT = 0.007
-MIN_BODY_PCT = 0.60
-MIN_RVOL = 2.0
-SL_PCT = 0.010
-TGT_PCT = 0.020
-WIN_HMS = {"09:15","09:30","09:45","10:00","10:15","10:30","10:45","11:00","11:15"}
+SL_PCT, TGT_PCT, TGT3_PCT = 0.010, 0.020, 0.030
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -48,133 +37,144 @@ FO_SYMBOLS = [
     "FORCEMOT","NAM-INDIA","COROMANDEL","MUTHOOTMF","RADICO","SUNDRMFAST","THERMAX","TATAINVEST",
     "GODFRYPHLP","KPRMILL","APARINDS","ABBOTINDIA","3MINDIA","GLAXO"
 ]
-
 def send_telegram(text):
     if not TG_TOKEN or not TG_CHAT_ID:
-        print("\n[TELEGRAM OUTPUT]\n" + text)
+        print(text)
         return
-    url = "https://" + f"api.telegram.org/bot{TG_TOKEN}/sendMessage"
     try:
-        requests.post(url, data={"chat_id": TG_CHAT_ID, "text": text}, timeout=15)
+        requests.post(f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage", data={"chat_id": TG_CHAT_ID, "text": text}, timeout=15)
     except Exception as e:
         print("TG error:", e)
 
-def fetch_symbol(sym):
+def sim_trade(after_df, entry, side, tgt_pct):
+    sl = entry * (1 - SL_PCT) if side == "CE" else entry * (1 + SL_PCT)
+    tgt = entry * (1 + tgt_pct) if side == "CE" else entry * (1 - tgt_pct)
+    risk = entry * SL_PCT
+    for _, r in after_df.iterrows():
+        hi, lo = float(r["High"]), float(r["Low"])
+        if side == "CE":
+            if lo <= sl: return -1.0, "SL"
+            if hi >= tgt: return tgt_pct / SL_PCT, "TGT"
+        else:
+            if hi >= sl: return -1.0, "SL"
+            if lo <= tgt: return tgt_pct / SL_PCT, "TGT"
+    if len(after_df) == 0:
+        return 0.0, "EOD"
+    cl = float(after_df.iloc[-1]["Close"])
+    ret = ((cl - entry) if side == "CE" else (entry - cl)) / risk
+    return ret, "EOD"
+
+def scan_sym(sym):
     try:
-        df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
-        if df is None or df.empty or len(df) < 30:
-            return sym, None
+        df = yf.download(f"{sym}.NS", period="60d", interval="15m", progress=False, auto_adjust=False)
+        if df is None or df.empty or len(df) < 120:
+            return [], False
         if isinstance(df.columns, pd.MultiIndex):
             df.columns = df.columns.get_level_values(0)
         df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
-        if df.index.tz is None:
-            df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata")
-        else:
-            df.index = df.index.tz_convert("Asia/Kolkata")
-        df["Date"] = df.index.date
-        df["HM"] = df.index.strftime("%H:%M")
-        return sym, df
+        df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
+        df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
+
+        daily = df.groupby("Date").agg(dh=("High", "max"), dl=("Low", "min"), do=("Open", "first"))
+        daily["drng"] = daily["dh"] - daily["dl"]
+        daily["prev_h"] = daily["dh"].shift(1)
+        daily["prev_l"] = daily["dl"].shift(1)
+        daily["prev_rng"] = daily["drng"].shift(1)
+        daily["avg5_rng"] = daily["drng"].shift(2).rolling(5).mean()
+        slot_avg = {}
+        dates = sorted(daily.index)
+        out = []
+        for d in dates:
+            tdf = df[df["Date"] == d]
+            if len(tdf) < 4:
+                continue
+            dinfo = daily.loc[d]
+            ph, pl = dinfo["prev_h"], dinfo["prev_l"]
+            day_open = float(dinfo["do"])
+            narrow = pd.notna(dinfo["prev_rng"]) and pd.notna(dinfo["avg5_rng"]) and (dinfo["prev_rng"] < dinfo["avg5_rng"])
+            eod_df = tdf[tdf["HM"] <= "15:00"]
+            for i in range(1, len(eod_df)):
+                bar = eod_df.iloc[i]
+                hm = bar["HM"]
+                if hm < "09:15" or hm > "11:15":
+                    continue
+                prior_vols = slot_avg.get(hm, [])
+                if len(prior_vols) < 3:
+                    continue
+                avg_v = sum(prior_vols[-10:]) / len(prior_vols[-10:])
+                if avg_v <= 0:
+                    continue
+                op, hi, lo, cl, vol = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"]), float(bar["Volume"])
+                rng = hi - lo
+                if op <= 0 or rng <= 0 or (rng / op) < 0.007 or (abs(cl - op) / rng) < 0.60:
+                    continue
+                rvol = vol / avg_v
+                if rvol < 3.0:
+                    continue
+                side = "CE" if cl > op else "PE"
+                prior_t = eod_df.iloc[:i]
+                if not ((cl > float(prior_t["High"].max())) if side == "CE" else (cl < float(prior_t["Low"].min()))):
+                    continue
+                pdhl = (pd.notna(ph) and cl > ph) if side == "CE" else (pd.notna(pl) and cl < pl)
+                stretch = abs(cl - day_open) / day_open if day_open > 0 else 0.0
+                after = eod_df.iloc[i + 1:]
+                r2, o2 = sim_trade(after, cl, side, TGT_PCT)
+                r3, o3 = sim_trade(after, cl, side, TGT3_PCT)
+                out.append({"d": d, "hm": hm, "rvol": rvol, "pdhl": bool(pdhl), "narrow": bool(narrow), "stretch": stretch, "r2": r2, "o2": o2, "r3": r3, "o3": o3})
+            for _, r in tdf.iterrows():
+                slot_avg.setdefault(r["HM"], []).append(float(r["Volume"]))
+        return out, True
     except Exception:
-        return sym, None
+        return [], False
 
-def sim_outcome(bars_after, side, entry, sl, tgt):
-    if bars_after.empty:
-        return "NO_BARS", 0.0, entry, ""
-    for ts, row in bars_after.iterrows():
-        hi, lo = float(row["High"]), float(row["Low"])
-        sl_hit = (lo <= sl) if side == "CE" else (hi >= sl)
-        tgt_hit = (hi >= tgt) if side == "CE" else (lo <= tgt)
-        hm = ts.strftime("%H:%M")
-        if sl_hit:
-            return "SL HIT", -1.0, sl, hm
-        if tgt_hit:
-            return "TARGET HIT", 2.0, tgt, hm
-    exit_px = float(bars_after["Close"].iloc[-1])
-    move = (exit_px - entry) if side == "CE" else (entry - exit_px)
-    r_val = move / (entry * SL_PCT)
-    return "EOD EXIT", r_val, exit_px, bars_after.index[-1].strftime("%H:%M")
-
-def round_atm(price):
-    step = 2.5 if price < 100 else 5 if price < 250 else 10 if price < 500 else 20 if price < 1000 else 50 if price < 2500 else 100 if price < 5000 else 200
-    return int(round(price / step) * step) if step >= 5 else round(price / step) * step
+def summarize(label, cands, dates, use_r3=False):
+    by_d = {}
+    for c in cands:
+        by_d.setdefault(c["d"], []).append(c)
+    trades, cur_l, max_l = [], 0, 0
+    cnt = {"TGT": 0, "SL": 0, "EOD": 0}
+    for d in dates:
+        cs = by_d.get(d)
+        if not cs:
+            continue
+        cs.sort(key=lambda x: (x["hm"], -x["rvol"]))
+        top = cs[0]
+        r, o = (top["r3"], top["o3"]) if use_r3 else (top["r2"], top["o2"])
+        trades.append(r)
+        cnt[o] = cnt.get(o, 0) + 1
+        cur_l = (cur_l + 1) if r < 0 else 0
+        max_l = max(max_l, cur_l)
+    n = len(trades)
+    if n == 0:
+        return f"{label}\n  0T"
+    wins = sum(1 for x in trades if x > 0)
+    gp = sum(x for x in trades if x > 0)
+    gl = abs(sum(x for x in trades if x < 0))
+    pf = gp / gl if gl > 0 else 9.99
+    return f"{label}\n  {n}T ({n}/{len(dates)}d) WR:{wins/n*100:.1f}% Net:{sum(trades):+.2f}R PF:{pf:.2f} MaxL:{max_l} | TGT:{cnt['TGT']} SL:{cnt['SL']} EOD:{cnt['EOD']}"
 
 def main():
-    data = {}
+    all_c, ok = [], 0
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
-        futs = [ex.submit(fetch_symbol, s) for s in FO_SYMBOLS]
-        for f in as_completed(futs):
-            sym, df = f.result()
-            if df is not None:
-                data[sym] = df
-
-    if not data:
-        send_telegram("No data fetched.")
+        for f in as_completed([ex.submit(scan_sym, s) for s in FO_SYMBOLS]):
+            cs, good = f.result()
+            ok += int(good)
+            all_c.extend(cs)
+    dates = sorted({c["d"] for c in all_c})
+    if not dates:
+        send_telegram("v8.1 Next Backtest: no data")
         return
-
-    all_dates = sorted({d for df in data.values() for d in df["Date"].unique()})
-    target_date = all_dates[-1]  # Latest trading day (18 Dec 2026)
-
-    cands = []
-    for sym, df in data.items():
-        day_df = df[df["Date"] == target_date]
-        if len(day_df) < 4:
-            continue
-        for bi in range(1, len(day_df) - 1):
-            bar = day_df.iloc[bi]
-            hm = bar["HM"]
-            if hm not in WIN_HMS:
-                continue
-            op, hi, lo, cl, vol = float(bar["Open"]), float(bar["High"]), float(bar["Low"]), float(bar["Close"]), float(bar["Volume"])
-            rng = hi - lo
-            if op <= 0 or rng <= 0:
-                continue
-            rng_pct = rng / op
-            body_pct = abs(cl - op) / rng
-            if rng_pct < MIN_RANGE_PCT or body_pct < MIN_BODY_PCT:
-                continue
-            prior = df[(df["Date"] < target_date) & (df["HM"] == hm)].tail(10)
-            if len(prior) < 3 or prior["Volume"].mean() <= 0:
-                continue
-            rvol = vol / float(prior["Volume"].mean())
-            if rvol < MIN_RVOL:
-                continue
-
-            side = "CE" if cl > op else "PE"
-            sl = cl * (1.0 - SL_PCT) if side == "CE" else cl * (1.0 + SL_PCT)
-            tgt = cl * (1.0 + TGT_PCT) if side == "CE" else cl * (1.0 - TGT_PCT)
-            ba = day_df.iloc[bi + 1:]
-            # Close time of 15m bar is hm + 15 min
-            bar_dt = day_df.index[bi]
-            alert_hm = (bar_dt + dt.timedelta(minutes=15)).strftime("%H:%M")
-            cands.append((hm, -rvol, sym, side, alert_hm, cl, sl, tgt, rng_pct*100, body_pct*100, rvol, ba))
-            break
-
-    if not cands:
-        send_telegram(f"v8 Replay ({target_date}): No Top-1 match found ({len(data)}/{len(FO_SYMBOLS)} OK)")
-        return
-
-    cands.sort(key=lambda x: (x[0], x[1]))
-    hm, _, sym, side, alert_hm, cl, sl, tgt, rp, bp, rv, ba = cands[0]
-    out_lbl, r_val, exit_px, exit_hm = sim_outcome(ba, side, cl, sl, tgt)
-    day_hi = float(ba["High"].max()) if not ba.empty else cl
-    day_lo = float(ba["Low"].min()) if not ba.empty else cl
-    strike = round_atm(cl)
-
-    msg = (
-        f"v8 Aaj Ka Exact Replay ({target_date})\n"
-        f"------------------------\n"
-        f"Alert Time: {alert_hm} IST (Bar: {hm})\n"
-        f"Trade: {sym} {strike} {side}\n"
-        f"Spot Entry: ₹{cl:.2f}\n"
-        f"SL (-1.0%): ₹{sl:.2f}\n"
-        f"Target (+2.0%): ₹{tgt:.2f}\n"
-        f"Strength: Range {rp:.2f}% | Body {bp:.0f}% | RVol {rv:.2f}x\n"
-        f"------------------------\n"
-        f"Outcome: {out_lbl} @ ₹{exit_px:.2f} ({exit_hm} IST) | {r_val:+.2f}R\n"
-        f"After Entry High/Low: ₹{day_hi:.2f} / ₹{day_lo:.2f}\n"
-        f"Total first-burst stocks: {len(cands)} | Scanned: {len(data)}/{len(FO_SYMBOLS)} OK"
-    )
-    send_telegram(msg)
+    lines = [
+        "v8.1 Next Backtest (60D 15m)",
+        f"{dates[0]} to {dates[-1]} ({len(dates)}d) | {ok}/{len(FO_SYMBOLS)} OK",
+        "------------------------",
+        summarize("A) v8.1 Base (1:2 RR)", all_c, dates),
+        summarize("B) v8.1 + PDH/PDL Break", [c for c in all_c if c["pdhl"]], dates),
+        summarize("C) v8.1 + Narrow Range (Prev<Avg5)", [c for c in all_c if c["narrow"]], dates),
+        summarize("D) v8.1 + Max Stretch <= 2.5%", [c for c in all_c if c["stretch"] <= 0.025], dates),
+        summarize("E) v8.1 + Runner TGT (1:3 RR)", all_c, dates, use_r3=True),
+    ]
+    send_telegram("\n\n".join(lines[:1]) + "\n" + "\n".join(lines[1:3]) + "\n\n" + "\n\n".join(lines[3:]))
 
 if __name__ == "__main__":
     main()
