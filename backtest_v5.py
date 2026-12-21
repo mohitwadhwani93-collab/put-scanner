@@ -6,7 +6,7 @@ warnings.filterwarnings("ignore")
 
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
-MAX_WORKERS, SL_PCT, TGT_PCT = 12, 0.010, 0.030
+MAX_WORKERS, SL_PCT, TGT_PCT, DAYS = 12, 0.010, 0.030, 7
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -46,20 +46,20 @@ def send_tg(text):
 
 def check_sym(sym):
     try:
-        df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
-        if df is None or df.empty or len(df) < 40: return [], [], False
+        df = yf.download(f"{sym}.NS", period="30d", interval="15m", progress=False, auto_adjust=False)
+        if df is None or df.empty or len(df) < 60: return [], [], False
         if isinstance(df.columns, pd.MultiIndex): df.columns = df.columns.get_level_values(0)
         df = df[["Open","High","Low","Close","Volume"]].dropna().copy()
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
         df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
         dates = sorted(df["Date"].unique())
-        last3 = dates[-3:]
+        last_n = dates[-DAYS:]
         daily = df.groupby("Date").agg(dh=("High","max"), dl=("Low","min"))
         daily["dr"] = daily["dh"] - daily["dl"]
         daily["prev_r"] = daily["dr"].shift(1)
         daily["avg5_r"] = daily["dr"].shift(2).rolling(5).mean()
         hits = []
-        for td in last3:
+        for td in last_n:
             di = daily.loc[td]
             if not (pd.notna(di["prev_r"]) and pd.notna(di["avg5_r"]) and di["prev_r"] < di["avg5_r"]): continue
             tdf = df[(df["Date"] == td) & (df["HM"] <= "15:00")]
@@ -90,9 +90,9 @@ def check_sym(sym):
                         if rh >= sl: out, ex_px, ex_hm = "SL HIT", sl, r["HM"]; break
                         if rl <= tgt: out, ex_px, ex_hm = "TGT HIT", tgt, r["HM"]; break
                 rr = ((ex_px-cl) if side=="CE" else (cl-ex_px))/(cl*SL_PCT)
-                hits.append({"d":td,"sym":sym,"side":side,"hm":hm,"entry":cl,"sl":sl,"tgt":tgt,"rng":rng/op*100,"body":abs(cl-op)/rng*100,"rvol":rvol,"out":out,"ex_px":ex_px,"ex_hm":ex_hm,"rr":rr})
+                hits.append({"d":td,"sym":sym,"side":side,"hm":hm,"entry":cl,"sl":sl,"tgt":tgt,"rvol":rvol,"out":out,"ex_px":ex_px,"ex_hm":ex_hm,"rr":rr})
                 break
-        return hits, last3, True
+        return hits, last_n, True
     except Exception:
         return [], [], False
 
@@ -100,26 +100,25 @@ def main():
     by_d, ok, dset = {}, 0, set()
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as ex:
         for f in as_completed([ex.submit(check_sym, s) for s in FO_SYMBOLS]):
-            hs, l3, g = f.result(); ok += int(g)
-            dset.update(l3)
+            hs, ln, g = f.result(); ok += int(g)
+            dset.update(ln)
             for h in hs: by_d.setdefault(h["d"], []).append(h)
-    last3 = sorted(dset)[-3:]
-    lines = [f"v8.2 NR Last-3-Days Replay | {ok}/{len(FO_SYMBOLS)} OK", "------------------------"]
-    tot_r = 0.0
-    for td in last3:
+    last_n = sorted(dset)[-DAYS:]
+    lines = [f"v8.2 NR Last-7-Days Replay | {ok}/{len(FO_SYMBOLS)} OK", "------------------------"]
+    tot_r, wins, trades = 0.0, 0, 0
+    for td in last_n:
         hs = by_d.get(td, [])
         if not hs:
-            lines.append(f"{td}: No trade triggered")
+            lines.append(f"{td}: No trade")
             continue
         hs.sort(key=lambda x: (x["hm"], -x["rvol"]))
-        t = hs[0]; tot_r += t["rr"]
+        t = hs[0]; tot_r += t["rr"]; trades += 1; wins += int(t["rr"] > 0)
         lines.append(
-            f"{td} | {t['sym']} {t['side']} (Bar {t['hm']})\n"
-            f"  Entry: ₹{t['entry']:.2f} | SL: ₹{t['sl']:.2f} | TGT: ₹{t['tgt']:.2f}\n"
-            f"  Rng {t['rng']:.2f}% | Body {t['body']:.0f}% | RVol {t['rvol']:.2f}x\n"
-            f"  Result: {t['out']} @ ₹{t['ex_px']:.2f} ({t['ex_hm']}) | {t['rr']:+.2f}R (of {len(hs)})"
+            f"{td} | {t['sym']} {t['side']} ({t['hm']}) RVol {t['rvol']:.1f}x\n"
+            f"  In ₹{t['entry']:.2f} | SL ₹{t['sl']:.2f} | TGT ₹{t['tgt']:.2f}\n"
+            f"  -> {t['out']} @ ₹{t['ex_px']:.2f} ({t['ex_hm']}) | {t['rr']:+.2f}R"
         )
-    lines.append(f"------------------------\n3-Day Net: {tot_r:+.2f}R")
+    lines.append(f"------------------------\n7D: {trades}/7T | W:{wins}/{trades} | Net: {tot_r:+.2f}R")
     send_tg("\n".join(lines))
 
 if __name__ == "__main__":
