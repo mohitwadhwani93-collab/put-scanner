@@ -51,6 +51,7 @@ FO_SYMBOLS = [
     "FORCEMOT","NAM-INDIA","COROMANDEL","MUTHOOTMF","RADICO","SUNDRMFAST","THERMAX","TATAINVEST",
     "GODFRYPHLP","KPRMILL","APARINDS","ABBOTINDIA","3MINDIA","GLAXO"
 ]
+
 def send_telegram(text):
     if not TG_TOKEN or not TG_CHAT_ID:
         print("\n[TELEGRAM OUTPUT]\n" + text)
@@ -83,30 +84,35 @@ def get_nifty_dir_today(today_ist):
     except Exception:
         pass
     return ndir
-
 def get_fyers_token():
     if FYERS_ACCESS_TOKEN:
         return FYERS_ACCESS_TOKEN, ""
     if not all([FYERS_APP_ID, FYERS_SECRET_KEY, FYERS_USER_ID, FYERS_PIN, FYERS_TOTP_KEY]):
         return "", "FYERS secrets incomplete"
+    hdr = {"User-Agent": "Mozilla/5.0"}
     try:
         import pyotp
         from fyers_apiv3 import fyersModel
-        r1 = requests.post("https://api-t2.fyers.in/vagator/v2/send_login_otp_v2", json={"fy_id": _b64(FYERS_USER_ID), "app_id": "2"}, timeout=15).json()
+        r1 = requests.post("https://api-t2.fyers.in/vagator/v2/send_login_otp", json={"fy_id": FYERS_USER_ID, "app_id": "2"}, headers=hdr, timeout=15).json()
+        if "request_key" not in r1:
+            r1 = requests.post("https://api-t2.fyers.in/vagator/v2/send_login_otp_v2", json={"fy_id": _b64(FYERS_USER_ID), "app_id": "2"}, headers=hdr, timeout=15).json()
         if "request_key" not in r1:
             return "", f"OTP step fail: {r1.get('message', r1.get('code', 'err'))}"
         totp = pyotp.TOTP(FYERS_TOTP_KEY).now()
-        r2 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_otp", json={"request_key": r1["request_key"], "otp": totp}, timeout=15).json()
+        r2 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_otp", json={"request_key": r1["request_key"], "otp": totp}, headers=hdr, timeout=15).json()
         if "request_key" not in r2:
             return "", f"TOTP fail: {r2.get('message', r2.get('code', 'err'))}"
-        r3 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_pin_v2", json={"request_key": r2["request_key"], "identity_type": "pin", "identifier": _b64(FYERS_PIN)}, timeout=15).json()
+        r3 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_pin", json={"request_key": r2["request_key"], "identity_type": "pin", "identifier": FYERS_PIN}, headers=hdr, timeout=15).json()
         bearer = (r3.get("data") or {}).get("access_token", "")
+        if not bearer:
+            r3 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_pin_v2", json={"request_key": r2["request_key"], "identity_type": "pin", "identifier": _b64(FYERS_PIN)}, headers=hdr, timeout=15).json()
+            bearer = (r3.get("data") or {}).get("access_token", "")
         if not bearer:
             return "", f"PIN fail: {r3.get('message', r3.get('code', 'err'))}"
         app_prefix, app_type = FYERS_APP_ID.split("-", 1) if "-" in FYERS_APP_ID else (FYERS_APP_ID, "100")
         r4 = requests.post(
             "https://api-t1.fyers.in/api/v3/token",
-            headers={"authorization": f"Bearer {bearer}"},
+            headers={"authorization": f"Bearer {bearer}", "User-Agent": "Mozilla/5.0"},
             json={"fyers_id": FYERS_USER_ID, "app_id": app_prefix, "redirect_uri": FYERS_REDIRECT_URI,
                   "appType": app_type, "code_challenge": "", "state": "v82", "scope": "", "nonce": "",
                   "response_type": "code", "create_cookie": True},
@@ -232,7 +238,6 @@ def scan_symbol(sym, today_ist, ndir):
         if rvol < MIN_RVOL:
             return None, True
         side = "CE" if cl > op else "PE"
-        # NIFTY Intraday Align (Green->CE only, Red->PE only)
         nd = ndir.get(hm, 0)
         if nd != 0 and ((side == "CE" and nd != 1) or (side == "PE" and nd != -1)):
             return None, True
