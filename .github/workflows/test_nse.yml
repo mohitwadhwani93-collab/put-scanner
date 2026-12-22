@@ -1,0 +1,38 @@
+name: Test NSE Option Chain
+on:
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install --quiet yfinance pandas requests
+      - env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          python - << 'EOF'
+          import datetime as dt
+          from mohit_put_scanner import fetch_nse_option_details, send_telegram
+          today_ist = dt.datetime.now(dt.timezone(dt.timedelta(hours=5, minutes=30))).date()
+          fd, ferr = fetch_nse_option_details("SRF", "PE", 2500.0, today_ist)
+          if fd and fd.get("atm"):
+              a, itm = fd["atm"], fd.get("itm")
+              msg = (
+                  f"NSE TEST OK!\n"
+                  f"ATM: {a['symbol']}\n"
+                  f"LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f}\n"
+                  f"OI: {a['oi']:,} (Chg {a['coi']:+,}) | IV: {a['iv']:.1f}%\n"
+                  f"Est Opt SL: ₹{a['opt_sl']:.2f} | TGT: ₹{a['opt_tgt']:.2f}"
+              )
+              if itm:
+                  msg += f"\nAlt 1-ITM: {itm['symbol']} | LTP: ₹{itm['ltp']:.2f} | OI: {itm['oi']:,}"
+          else:
+              msg = f"NSE TEST FAIL:\n{ferr}"
+          send_telegram(msg)
+          print(msg)
+          EOF
