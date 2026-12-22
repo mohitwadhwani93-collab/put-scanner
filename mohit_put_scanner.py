@@ -1,20 +1,15 @@
-import os, base64, warnings, datetime as dt
-from urllib.parse import urlparse, parse_qs
+import os, time, warnings, datetime as dt
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import quote
 import pandas as pd, requests, yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-# ---- CONFIG (v8.2+NIFTY NR Breakout + Auto-TOTP FYERS v3) ----
+# ---- CONFIG (v8.2+NIFTY NR Breakout + Free NSE Option Chain) ----
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "").strip()
-FYERS_SECRET_KEY = os.environ.get("FYERS_SECRET_KEY", "").strip()
-FYERS_USER_ID = os.environ.get("FYERS_USER_ID", "").strip()
-FYERS_PIN = os.environ.get("FYERS_PIN", "").strip()
-FYERS_TOTP_KEY = os.environ.get("FYERS_TOTP_KEY", "").replace(" ", "").strip()
 FYERS_ACCESS_TOKEN = os.environ.get("FYERS_ACCESS_TOKEN", "").strip()
-FYERS_REDIRECT_URI = os.environ.get("FYERS_REDIRECT_URI", "https://www.google.com").strip()
 
 MAX_WORKERS = 12
 MIN_RANGE_PCT = 0.007
@@ -61,9 +56,6 @@ def send_telegram(text):
     except Exception as e:
         print("TG error:", e)
 
-def _b64(s):
-    return base64.b64encode(s.encode("ascii")).decode("ascii")
-
 def get_nifty_dir_today(today_ist):
     ndir = {}
     try:
@@ -84,50 +76,6 @@ def get_nifty_dir_today(today_ist):
     except Exception:
         pass
     return ndir
-def get_fyers_token():
-    if FYERS_ACCESS_TOKEN:
-        return FYERS_ACCESS_TOKEN, ""
-    if not all([FYERS_APP_ID, FYERS_SECRET_KEY, FYERS_USER_ID, FYERS_PIN, FYERS_TOTP_KEY]):
-        return "", "FYERS secrets incomplete"
-    hdr = {"User-Agent": "Mozilla/5.0"}
-    try:
-        import pyotp
-        from fyers_apiv3 import fyersModel
-        r1 = requests.post("https://api-t2.fyers.in/vagator/v2/send_login_otp", json={"fy_id": FYERS_USER_ID, "app_id": "2"}, headers=hdr, timeout=15).json()
-        if "request_key" not in r1:
-            r1 = requests.post("https://api-t2.fyers.in/vagator/v2/send_login_otp_v2", json={"fy_id": _b64(FYERS_USER_ID), "app_id": "2"}, headers=hdr, timeout=15).json()
-        if "request_key" not in r1:
-            return "", f"OTP step fail: {r1.get('message', r1.get('code', 'err'))}"
-        totp = pyotp.TOTP(FYERS_TOTP_KEY).now()
-        r2 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_otp", json={"request_key": r1["request_key"], "otp": totp}, headers=hdr, timeout=15).json()
-        if "request_key" not in r2:
-            return "", f"TOTP fail: {r2.get('message', r2.get('code', 'err'))}"
-        r3 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_pin", json={"request_key": r2["request_key"], "identity_type": "pin", "identifier": FYERS_PIN}, headers=hdr, timeout=15).json()
-        bearer = (r3.get("data") or {}).get("access_token", "")
-        if not bearer:
-            r3 = requests.post("https://api-t2.fyers.in/vagator/v2/verify_pin_v2", json={"request_key": r2["request_key"], "identity_type": "pin", "identifier": _b64(FYERS_PIN)}, headers=hdr, timeout=15).json()
-            bearer = (r3.get("data") or {}).get("access_token", "")
-        if not bearer:
-            return "", f"PIN fail: {r3.get('message', r3.get('code', 'err'))}"
-        app_prefix, app_type = FYERS_APP_ID.split("-", 1) if "-" in FYERS_APP_ID else (FYERS_APP_ID, "100")
-        r4 = requests.post(
-            "https://api-t1.fyers.in/api/v3/token",
-            headers={"authorization": f"Bearer {bearer}", "User-Agent": "Mozilla/5.0"},
-            json={"fyers_id": FYERS_USER_ID, "app_id": app_prefix, "redirect_uri": FYERS_REDIRECT_URI,
-                  "appType": app_type, "code_challenge": "", "state": "v82", "scope": "", "nonce": "",
-                  "response_type": "code", "create_cookie": True},
-            timeout=15
-        ).json()
-        url = r4.get("Url", "")
-        auth_code = parse_qs(urlparse(url).query).get("auth_code", [""])[0]
-        if not auth_code:
-            return "", f"Auth code fail: {r4.get('message', r4.get('code', 'err'))}"
-        sess = fyersModel.SessionModel(client_id=FYERS_APP_ID, secret_key=FYERS_SECRET_KEY, redirect_uri=FYERS_REDIRECT_URI, response_type="code", grant_type="authorization_code")
-        sess.set_token(auth_code)
-        tok = sess.generate_token().get("access_token", "")
-        return (tok, "") if tok else ("", "FYERS token exchange failed")
-    except Exception as e:
-        return "", f"FYERS login err: {str(e)[:70]}"
 
 def get_expiry_label(today_ist):
     y, m = today_ist.year, today_ist.month
@@ -147,39 +95,131 @@ def round_atm_strike(p):
     v = round(p / s) * s
     return int(v) if s >= 5 else v
 
-def fetch_fyers_option_details(sym, side, spot_price, today_ist):
-    tok, err = get_fyers_token()
-    if not tok:
-        return None, err
+def _parse_nse_date(s):
+    for fmt in ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d"):
+        try:
+            return dt.datetime.strptime(s, fmt).date()
+        except Exception:
+            continue
+    return None
+def fetch_nse_option_details(sym, side, spot_price, today_ist):
+    hdr = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.nseindia.com/option-chain",
+    }
+    sess = requests.Session()
+    sess.headers.update(hdr)
+    sym_q = quote(sym, safe="")
+    try:
+        sess.get("https://www.nseindia.com", timeout=10)
+        time.sleep(0.4)
+        rows, chosen_exp, live_spot = [], "", spot_price
+        err_msg = ""
+
+        # 1) Try newer NSE NextApi endpoint
+        dd = sess.get(f"https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getOptionChainDropdown&symbol={sym_q}", timeout=12)
+        if dd.status_code == 200:
+            exps = dd.json().get("expiryDates", [])
+            for e in exps:
+                ed = _parse_nse_date(e)
+                if ed and (ed - today_ist).days >= 5:
+                    chosen_exp = e
+                    break
+            if not chosen_exp and exps:
+                chosen_exp = exps[0]
+            if chosen_exp:
+                oc = sess.get(f"https://www.nseindia.com/api/NextApi/apiClient/GetQuoteApi?functionName=getOptionChainData&symbol={sym_q}&params=expiryDate={quote(chosen_exp, safe='')}", timeout=12)
+                if oc.status_code == 200:
+                    j = oc.json()
+                    recs = j.get("records") or j
+                    rows = recs.get("data", [])
+                    live_spot = float(recs.get("underlyingValue") or spot_price)
+                else:
+                    err_msg = f"NextApi OC HTTP {oc.status_code}"
+        else:
+            err_msg = f"NextApi DD HTTP {dd.status_code}"
+
+        # 2) Fallback to classic option-chain-equities endpoint
+        if not rows:
+            oc2 = sess.get(f"https://www.nseindia.com/api/option-chain-equities?symbol={sym_q}", timeout=12)
+            if oc2.status_code == 200:
+                recs = oc2.json().get("records", {})
+                exps = recs.get("expiryDates", [])
+                for e in exps:
+                    ed = _parse_nse_date(e)
+                    if ed and (ed - today_ist).days >= 5:
+                        chosen_exp = e
+                        break
+                if not chosen_exp and exps:
+                    chosen_exp = exps[0]
+                all_rows = recs.get("data", [])
+                rows = [r for r in all_rows if r.get("expiryDate") == chosen_exp] if chosen_exp else all_rows
+                live_spot = float(recs.get("underlyingValue") or spot_price)
+            elif not err_msg:
+                err_msg = f"NSE HTTP {oc2.status_code}"
+            else:
+                err_msg = f"{err_msg} | Legacy HTTP {oc2.status_code}"
+
+        opts = sorted([r for r in rows if side in r and r.get("strikePrice")], key=lambda r: float(r["strikePrice"]))
+        if not opts:
+            return None, err_msg or "NSE empty chain"
+        atm = min(opts, key=lambda r: abs(float(r["strikePrice"]) - live_spot))
+        idx = opts.index(atm)
+        itm = opts[idx - 1] if (side == "CE" and idx > 0) else (opts[idx + 1] if (side == "PE" and idx < len(opts) - 1) else None)
+
+        def fmt(r, is_atm):
+            if not r: return None
+            d = r.get(side, {})
+            sk = float(r["strikePrice"])
+            sk_s = str(int(sk)) if sk.is_integer() else str(sk)
+            ltp = float(d.get("lastPrice") or 0)
+            bid = float(d.get("bidprice") or d.get("buyPrice1") or 0)
+            ask = float(d.get("askPrice") or d.get("sellPrice1") or 0)
+            oi = int(d.get("openInterest") or 0)
+            coi = int(d.get("changeinOpenInterest") or 0)
+            iv = float(d.get("impliedVolatility") or 0)
+            delta = 0.50 if is_atm else 0.65
+            return {
+                "symbol": f"{sym} {chosen_exp} {sk_s} {side}",
+                "ltp": ltp, "bid": bid, "ask": ask,
+                "spread": (ask - bid) if (ask > 0 and bid > 0) else 0.0,
+                "oi": oi, "coi": coi, "iv": iv, "delta": delta,
+                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT) if ltp > 0 else 0,
+                "opt_tgt": (ltp + delta * live_spot * TGT_PCT) if ltp > 0 else 0,
+            }
+        return {"src": "NSE", "expiry": chosen_exp, "atm": fmt(atm, True), "itm": fmt(itm, False)}, ""
+    except Exception as e:
+        return None, f"NSE err: {str(e)[:60]}"
+
+def fetch_fyers_token_only(sym, side, spot_price, today_ist):
+    if not (FYERS_ACCESS_TOKEN and FYERS_APP_ID):
+        return None, ""
     try:
         from fyers_apiv3 import fyersModel
-        fyers = fyersModel.FyersModel(client_id=FYERS_APP_ID, is_async=False, token=tok, log_path="")
+        fyers = fyersModel.FyersModel(client_id=FYERS_APP_ID, is_async=False, token=FYERS_ACCESS_TOKEN, log_path="")
         fyers_sym = f"NSE:{sym}-EQ"
         base_resp = fyers.optionchain(data={"symbol": fyers_sym, "strikecount": 3, "timestamp": "", "greeks": "1"})
         if not isinstance(base_resp, dict) or base_resp.get("s") != "ok":
-            return None, f"FYERS error: {base_resp.get('message', 'chain fail')}"
+            return None, ""
         data = base_resp.get("data", {})
         expiries = data.get("expiryData", [])
         chosen_exp, chosen_ts = "", ""
         for e in expiries:
-            try:
-                ed = dt.datetime.strptime(e.get("date", ""), "%d-%m-%Y").date()
-                if (ed - today_ist).days >= 5:
-                    chosen_exp, chosen_ts = e.get("date", ""), str(e.get("expiry", ""))
-                    break
-            except Exception:
-                continue
+            ed = _parse_nse_date(e.get("date", ""))
+            if ed and (ed - today_ist).days >= 5:
+                chosen_exp, chosen_ts = e.get("date", ""), str(e.get("expiry", ""))
+                break
         if chosen_ts and expiries and chosen_ts != str(expiries[0].get("expiry", "")):
             r2 = fyers.optionchain(data={"symbol": fyers_sym, "strikecount": 3, "timestamp": chosen_ts, "greeks": "1"})
             if isinstance(r2, dict) and r2.get("s") == "ok":
                 data = r2.get("data", data)
-        elif expiries and not chosen_exp:
-            chosen_exp = expiries[0].get("date", "")
         chain = data.get("optionsChain", [])
         live_spot = next((float(r["ltp"]) for r in chain if r.get("strike_price") == -1 and r.get("ltp")), spot_price)
         opts = sorted([r for r in chain if r.get("option_type") == side and r.get("strike_price", -1) > 0], key=lambda r: float(r["strike_price"]))
         if not opts:
-            return None, "No option strikes returned"
+            return None, ""
         atm = min(opts, key=lambda r: abs(float(r["strike_price"]) - live_spot))
         idx = opts.index(atm)
         itm = opts[idx - 1] if (side == "CE" and idx > 0) else (opts[idx + 1] if (side == "PE" and idx < len(opts) - 1) else None)
@@ -187,17 +227,18 @@ def fetch_fyers_option_details(sym, side, spot_price, today_ist):
             if not r: return None
             ltp, bid, ask = float(r.get("ltp") or 0), float(r.get("bid") or 0), float(r.get("ask") or 0)
             g = r.get("greeks") or {}
-            delta = float(g.get("delta") or (0.50 if r is atm else 0.65))
+            delta = abs(float(g.get("delta") or (0.50 if r is atm else 0.65)))
             return {
                 "symbol": r.get("symbol", ""), "ltp": ltp, "bid": bid, "ask": ask,
                 "spread": (ask - bid) if (ask > 0 and bid > 0) else 0.0,
-                "oi": int(r.get("oi") or 0), "delta": delta, "iv": float(g.get("iv") or 0),
-                "opt_sl": max(0.05, ltp - abs(delta) * live_spot * SL_PCT) if ltp > 0 else 0,
-                "opt_tgt": (ltp + abs(delta) * live_spot * TGT_PCT) if ltp > 0 else 0,
+                "oi": int(r.get("oi") or 0), "coi": int(r.get("oich") or 0),
+                "iv": float(g.get("iv") or 0), "delta": delta,
+                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT) if ltp > 0 else 0,
+                "opt_tgt": (ltp + delta * live_spot * TGT_PCT) if ltp > 0 else 0,
             }
-        return {"expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
-    except Exception as e:
-        return None, f"FYERS error: {str(e)[:80]}"
+        return {"src": "FYERS", "expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
+    except Exception:
+        return None, ""
 def scan_symbol(sym, today_ist, ndir):
     try:
         df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
@@ -271,16 +312,27 @@ def main():
         return
     matches.sort(key=lambda x: x["rvol"], reverse=True)
     top = matches[0]
-    fd, ferr = fetch_fyers_option_details(top["sym"], top["side"], top["entry"], today_ist)
+    fd, ferr = fetch_fyers_token_only(top["sym"], top["side"], top["entry"], today_ist)
+    if not fd:
+        fd, ferr = fetch_nse_option_details(top["sym"], top["side"], top["entry"], today_ist)
     if fd and fd.get("atm"):
         a, itm = fd["atm"], fd.get("itm")
-        opt_txt = f"ATM: {a['symbol']} (Exp {fd.get('expiry') or exp_lbl})\n  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n  OI: {a['oi']:,} | Delta: {a['delta']:.2f} | IV: {a['iv']:.1f}%\n  Est Opt SL: ₹{a['opt_sl']:.2f} | Est Opt TGT: ₹{a['opt_tgt']:.2f}"
+        opt_txt = (
+            f"ATM [{fd['src']}]: {a['symbol']}\n"
+            f"  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n"
+            f"  OI: {a['oi']:,} (Chg {a['coi']:+,}) | IV: {a['iv']:.1f}% | ~Δ {a['delta']:.2f}\n"
+            f"  Est Opt SL: ₹{a['opt_sl']:.2f} | Est Opt TGT: ₹{a['opt_tgt']:.2f}"
+        )
         if itm:
-            opt_txt += f"\nAlt 1-ITM: {itm['symbol']}\n  LTP: ₹{itm['ltp']:.2f} | OI: {itm['oi']:,} | Delta: {itm['delta']:.2f}\n  Est Opt SL: ₹{itm['opt_sl']:.2f} | Est Opt TGT: ₹{itm['opt_tgt']:.2f}"
+            opt_txt += (
+                f"\nAlt 1-ITM: {itm['symbol']}\n"
+                f"  LTP: ₹{itm['ltp']:.2f} | OI: {itm['oi']:,} (Chg {itm['coi']:+,}) | IV: {itm['iv']:.1f}%\n"
+                f"  Est Opt SL: ₹{itm['opt_sl']:.2f} | Est Opt TGT: ₹{itm['opt_tgt']:.2f}"
+            )
     else:
         st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
         ir = (sk - st) if top["side"] == "CE" else (sk + st)
-        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-ITM):  {top['sym']} {exp_lbl} {int(ir) if st >= 5 else ir} {top['side']}\nFYERS Note:   {ferr} (live LTP app me check karein)"
+        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-ITM):  {top['sym']} {exp_lbl} {int(ir) if st >= 5 else ir} {top['side']}\nChain Note:   {ferr}"
     send_telegram(
         f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
         f"{opt_txt}\n------------------------\n"
