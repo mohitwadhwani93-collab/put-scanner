@@ -17,6 +17,8 @@ MIN_BODY_PCT = 0.60
 MIN_RVOL = 3.0
 SL_PCT = 0.010
 TGT_PCT = 0.030          # Strict 1:3 RR (60D: +26.12R, PF 2.35, MaxL 3, Dec +5.1R)
+MIN_DTE = 10             # Auto-roll to next month when < 10 days to expiry (low theta)
+OPT_SL_BUF = 1.15        # 1.15x breathing buffer on Option SL vs Spot 1%
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -82,7 +84,7 @@ def get_expiry_label(today_ist):
     nm = dt.date(y + 1, 1, 1) if m == 12 else dt.date(y, m + 1, 1)
     ld = nm - dt.timedelta(days=1)
     exp = ld - dt.timedelta(days=(ld.weekday() - 1) % 7)
-    if (exp - today_ist).days < 5:
+    if (exp - today_ist).days < MIN_DTE:
         am = dt.date(nm.year + 1, 1, 1) if nm.month == 12 else dt.date(nm.year, nm.month + 1, 1)
         return am.strftime("%b").upper() if am != nm else nm.strftime("%b").upper()
     return today_ist.strftime("%b").upper()
@@ -124,7 +126,7 @@ def fetch_nse_option_details(sym, side, spot_price, today_ist):
             exps = dd.json().get("expiryDates", [])
             for e in exps:
                 ed = _parse_nse_date(e)
-                if ed and (ed - today_ist).days >= 5:
+                if ed and (ed - today_ist).days >= MIN_DTE:
                     chosen_exp = e
                     break
             if not chosen_exp and exps:
@@ -149,7 +151,7 @@ def fetch_nse_option_details(sym, side, spot_price, today_ist):
                 exps = recs.get("expiryDates", [])
                 for e in exps:
                     ed = _parse_nse_date(e)
-                    if ed and (ed - today_ist).days >= 5:
+                    if ed and (ed - today_ist).days >= MIN_DTE:
                         chosen_exp = e
                         break
                 if not chosen_exp and exps:
@@ -186,7 +188,7 @@ def fetch_nse_option_details(sym, side, spot_price, today_ist):
                 "ltp": ltp, "bid": bid, "ask": ask,
                 "spread": (ask - bid) if (ask > 0 and bid > 0) else 0.0,
                 "oi": oi, "coi": coi, "iv": iv, "delta": delta,
-                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT) if ltp > 0 else 0,
+                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT * OPT_SL_BUF) if ltp > 0 else 0,
                 "opt_tgt": (ltp + delta * live_spot * TGT_PCT) if ltp > 0 else 0,
             }
         return {"src": "NSE", "expiry": chosen_exp, "atm": fmt(atm, True), "itm": fmt(itm, False)}, ""
@@ -208,7 +210,7 @@ def fetch_fyers_token_only(sym, side, spot_price, today_ist):
         chosen_exp, chosen_ts = "", ""
         for e in expiries:
             ed = _parse_nse_date(e.get("date", ""))
-            if ed and (ed - today_ist).days >= 5:
+            if ed and (ed - today_ist).days >= MIN_DTE:
                 chosen_exp, chosen_ts = e.get("date", ""), str(e.get("expiry", ""))
                 break
         if chosen_ts and expiries and chosen_ts != str(expiries[0].get("expiry", "")):
@@ -233,7 +235,7 @@ def fetch_fyers_token_only(sym, side, spot_price, today_ist):
                 "spread": (ask - bid) if (ask > 0 and bid > 0) else 0.0,
                 "oi": int(r.get("oi") or 0), "coi": int(r.get("oich") or 0),
                 "iv": float(g.get("iv") or 0), "delta": delta,
-                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT) if ltp > 0 else 0,
+                "opt_sl": max(0.05, ltp - delta * live_spot * SL_PCT * OPT_SL_BUF) if ltp > 0 else 0,
                 "opt_tgt": (ltp + delta * live_spot * TGT_PCT) if ltp > 0 else 0,
             }
         return {"src": "FYERS", "expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
@@ -317,8 +319,21 @@ def main():
         fd, ferr = fetch_nse_option_details(top["sym"], top["side"], top["entry"], today_ist)
     if fd and fd.get("atm"):
         a, itm = fd["atm"], fd.get("itm")
+        atm_spr_pct = (a["spread"] / a["ltp"] * 100) if (a["ltp"] > 0 and a["spread"] > 0) else 0.0
+        use_itm = bool(itm) and (
+            (atm_spr_pct > 2.5 and itm["oi"] >= a["oi"]) or
+            (itm["oi"] > a["oi"] * 1.25)
+        )
+        pick, pick_lbl = (itm, "1-ITM") if use_itm else (a, "ATM")
+        reason = "better OI / tight spread" if use_itm else "default liquid ATM"
+        max_buy = pick["ltp"] * 1.15 if pick["ltp"] > 0 else 0.0
         opt_txt = (
-            f"ATM [{fd['src']}]: {a['symbol']}\n"
+            f"PICK ({pick_lbl}): {pick['symbol']} [{fd['src']}]\n"
+            f"  Why: {reason} | Limit | 1 Lot | Only 1st alert/day\n"
+            f"  Max Buy: ₹{max_buy:.2f} (upar ho to SKIP — No Chase!)\n"
+            f"  OPT EXIT (1.15x buf): SL ₹{pick['opt_sl']:.2f} / TGT ₹{pick['opt_tgt']:.2f} | 3:15 PM\n"
+            f"------------------------\n"
+            f"ATM: {a['symbol']}\n"
             f"  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n"
             f"  OI: {a['oi']:,} (Chg {a['coi']:+,}) | IV: {a['iv']:.1f}% | ~Δ {a['delta']:.2f}\n"
             f"  Est Opt SL: ₹{a['opt_sl']:.2f} | Est Opt TGT: ₹{a['opt_tgt']:.2f}"
