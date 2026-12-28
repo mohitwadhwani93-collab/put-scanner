@@ -19,6 +19,8 @@ SL_PCT = 0.010
 TGT_PCT = 0.030          # Strict 1:3 RR (60D: +26.12R, PF 2.35, MaxL 3, Dec +5.1R)
 MIN_DTE = 10             # Auto-roll to next month when < 10 days to expiry (low theta)
 OPT_SL_BUF = 1.15        # 1.15x breathing buffer on Option SL vs Spot 1%
+MIN_OPT_OI = 50          # Minimum OI for tradeable liquidity (else auto-SKIP)
+MAX_SPREAD_PCT = 5.0     # Max Bid-Ask spread % before auto-SKIP
 
 FO_SYMBOLS = [
     "360ONE","ABB","ABCAPITAL","ADANIENSOL","ADANIENT","ADANIGREEN","ADANIPORTS","ALKEM",
@@ -104,6 +106,7 @@ def _parse_nse_date(s):
         except Exception:
             continue
     return None
+
 def fetch_nse_option_details(sym, side, spot_price, today_ist):
     hdr = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -241,6 +244,7 @@ def fetch_fyers_token_only(sym, side, spot_price, today_ist):
         return {"src": "FYERS", "expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
     except Exception:
         return None, ""
+
 def scan_symbol(sym, today_ist, ndir):
     try:
         df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
@@ -318,20 +322,56 @@ def main():
     if not fd:
         fd, ferr = fetch_nse_option_details(top["sym"], top["side"], top["entry"], today_ist)
     if fd and fd.get("atm"):
+        def _liq_issues(o):
+            if not o:
+                return ["Missing strike"]
+            issues = []
+            if o["ltp"] <= 0:
+                issues.append("No live LTP (₹0.00)")
+            if o["oi"] < MIN_OPT_OI:
+                issues.append(f"Low OI ({o['oi']:,} < {MIN_OPT_OI})")
+            ref_p = o["ltp"] if o["ltp"] > 0 else ((o["bid"] + o["ask"]) / 2 if (o["bid"] > 0 and o["ask"] > 0) else 0.0)
+            if ref_p > 0 and o["spread"] > 0:
+                sp = o["spread"] / ref_p * 100
+                if sp > MAX_SPREAD_PCT:
+                    issues.append(f"Wide spread ({sp:.1f}% > {MAX_SPREAD_PCT:.0f}%)")
+            return issues
+
         a, itm = fd["atm"], fd.get("itm")
-        atm_spr_pct = (a["spread"] / a["ltp"] * 100) if (a["ltp"] > 0 and a["spread"] > 0) else 0.0
-        use_itm = bool(itm) and (
-            (atm_spr_pct > 2.5 and itm["oi"] >= a["oi"]) or
-            (itm["oi"] > a["oi"] * 1.25)
-        )
-        pick, pick_lbl = (itm, "1-ITM") if use_itm else (a, "ATM")
-        reason = "better OI / tight spread" if use_itm else "default liquid ATM"
-        max_buy = pick["ltp"] * 1.15 if pick["ltp"] > 0 else 0.0
+        a_bad = _liq_issues(a)
+        i_bad = _liq_issues(itm)
+        a_ok, i_ok = (len(a_bad) == 0), (bool(itm) and len(i_bad) == 0)
+
+        if not a_ok and not i_ok:
+            hdr_txt = (
+                f"SKIP — ILLIQUID / NO LTP (TRADE MAT LO!)\n"
+                f"  Strike: {a['symbol']} [{fd['src']}]\n"
+                f"  ATM Reason: {', '.join(a_bad)}\n"
+                f"  1-ITM Reason: {', '.join(i_bad)}"
+            )
+        else:
+            if a_ok and i_ok:
+                atm_spr_pct = (a["spread"] / a["ltp"] * 100) if (a["ltp"] > 0 and a["spread"] > 0) else 0.0
+                use_itm = (
+                    (atm_spr_pct > 2.5 and itm["oi"] >= a["oi"]) or
+                    (itm["oi"] > a["oi"] * 1.25)
+                )
+                pick, pick_lbl = (itm, "1-ITM") if use_itm else (a, "ATM")
+                reason = "better OI / tight spread" if use_itm else "default liquid ATM"
+            elif i_ok:
+                pick, pick_lbl, reason = itm, "1-ITM", "ATM illiquid — switched to liquid 1-ITM"
+            else:
+                pick, pick_lbl, reason = a, "ATM", "default liquid ATM"
+            max_buy = pick["ltp"] * 1.15
+            hdr_txt = (
+                f"PICK ({pick_lbl}): {pick['symbol']} [{fd['src']}]\n"
+                f"  Why: {reason} | Limit | 1 Lot | Only 1st alert/day\n"
+                f"  Max Buy: ₹{max_buy:.2f} (upar ho to SKIP — No Chase!)\n"
+                f"  OPT EXIT (1.15x buf): SL ₹{pick['opt_sl']:.2f} / TGT ₹{pick['opt_tgt']:.2f} | 3:15 PM"
+            )
+
         opt_txt = (
-            f"PICK ({pick_lbl}): {pick['symbol']} [{fd['src']}]\n"
-            f"  Why: {reason} | Limit | 1 Lot | Only 1st alert/day\n"
-            f"  Max Buy: ₹{max_buy:.2f} (upar ho to SKIP — No Chase!)\n"
-            f"  OPT EXIT (1.15x buf): SL ₹{pick['opt_sl']:.2f} / TGT ₹{pick['opt_tgt']:.2f} | 3:15 PM\n"
+            f"{hdr_txt}\n"
             f"------------------------\n"
             f"ATM: {a['symbol']}\n"
             f"  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n"
@@ -347,15 +387,4 @@ def main():
     else:
         st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
         ir = (sk - st) if top["side"] == "CE" else (sk + st)
-        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-ITM):  {top['sym']} {exp_lbl} {int(ir) if st >= 5 else ir} {top['side']}\nChain Note:   {ferr}"
-    send_telegram(
-        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
-        f"{opt_txt}\n------------------------\n"
-        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+3%)\n"
-        f"RR: Strict 1:3 | Hard Exit: 3:15 PM IST\n"
-        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | NR: YES | NIFTY: {top['nifty']}\n"
-        f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
-    )
-
-if __name__ == "__main__":
-    main()
+        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-IT
