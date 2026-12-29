@@ -387,4 +387,21 @@ def main():
     else:
         st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
         ir = (sk - st) if top["side"] == "CE" else (sk + st)
-        opt_txt = f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\nAlt (1-IT
+                ir_s = int(ir) if st >= 5 else ir
+        opt_txt = (
+            f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\n"
+            f"Alt (1-ITM):  {top['sym']} {exp_lbl} {ir_s} {top['side']}\n"
+            f"Chain Note:   {ferr}"
+        )
+    send_telegram(
+        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n"
+        f"------------------------\n{opt_txt}\n------------------------\n"
+        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+3%)\n"
+        f"RR: Strict 1:3 | Hard Exit: 3:15 PM IST\n"
+        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | NR: YES | NIFTY: {top['nifty']}\n"
+        f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
+    )
+
+if __name__ == "__main__":
+    main()
+
