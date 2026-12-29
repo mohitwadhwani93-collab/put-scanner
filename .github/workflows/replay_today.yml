@@ -1,0 +1,20 @@
+name: Replay Single Day v8.2+NIFTY
+on:
+  workflow_dispatch:
+    inputs:
+      target_date:
+        description: "YYYY-MM-DD (blank = latest day)"
+        required: false
+        default: ""
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install yfinance pandas requests
+      - env:
+          TARGET_DATE: ${{ github.event.inputs.target_date }}
+        run: python replay_today.py
