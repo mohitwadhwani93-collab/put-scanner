@@ -106,7 +106,6 @@ def _parse_nse_date(s):
         except Exception:
             continue
     return None
-
 def fetch_nse_option_details(sym, side, spot_price, today_ist):
     hdr = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -244,7 +243,6 @@ def fetch_fyers_token_only(sym, side, spot_price, today_ist):
         return {"src": "FYERS", "expiry": chosen_exp, "atm": fmt(atm), "itm": fmt(itm)}, ""
     except Exception:
         return None, ""
-
 def scan_symbol(sym, today_ist, ndir):
     try:
         df = yf.download(f"{sym}.NS", period="25d", interval="15m", progress=False, auto_adjust=False)
@@ -387,15 +385,15 @@ def main():
     else:
         st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
         ir = (sk - st) if top["side"] == "CE" else (sk + st)
-                ir_s = int(ir) if st >= 5 else ir
+        ir_s = int(ir) if st >= 5 else ir
         opt_txt = (
             f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\n"
             f"Alt (1-ITM):  {top['sym']} {exp_lbl} {ir_s} {top['side']}\n"
             f"Chain Note:   {ferr}"
         )
     send_telegram(
-        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n"
-        f"------------------------\n{opt_txt}\n------------------------\n"
+        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
+        f"{opt_txt}\n------------------------\n"
         f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+3%)\n"
         f"RR: Strict 1:3 | Hard Exit: 3:15 PM IST\n"
         f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | NR: YES | NIFTY: {top['nifty']}\n"
@@ -404,4 +402,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
