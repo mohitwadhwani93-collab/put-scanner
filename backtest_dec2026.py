@@ -9,7 +9,7 @@ from mohit_put_scanner import (
     FO_SYMBOLS, MAX_WORKERS, MIN_RANGE_PCT, MIN_BODY_PCT, MIN_RVOL, SL_PCT
 )
 
-START_DATE = dt.date(2026, 12, 1)
+START_DATE = dt.date(2026, 10, 1)
 END_DATE = dt.date(2026, 12, 30)
 
 # (label, tgt_pct, exit_hm, min_adr_pct)
