@@ -5,7 +5,7 @@ import pandas as pd, requests, yfinance as yf
 
 warnings.filterwarnings("ignore")
 
-# ---- CONFIG (v8.2+NIFTY NR Breakout + Free NSE Option Chain) ----
+# ---- CONFIG (v8.3+NIFTY NR + ADR>=2.5% + 1:2 RR + Free NSE Option Chain) ----
 TG_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN", "")
 TG_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 FYERS_APP_ID = os.environ.get("FYERS_APP_ID", "").strip()
@@ -16,7 +16,8 @@ MIN_RANGE_PCT = 0.007
 MIN_BODY_PCT = 0.60
 MIN_RVOL = 3.0
 SL_PCT = 0.010
-TGT_PCT = 0.030          # Strict 1:3 RR (60D: +26.12R, PF 2.35, MaxL 3, Dec +5.1R)
+TGT_PCT = 0.020          # Strict 1:2 RR (v8.3+NIFTY 60D: PURE +19R, +28.97R, PF 3.19, MaxL 2)
+MIN_ADR_PCT = 2.5        # Min 10-day avg daily range % (filters slow stocks)
 MIN_DTE = 10             # Auto-roll to next month when < 10 days to expiry (low theta)
 OPT_SL_BUF = 1.15        # 1.15x breathing buffer on Option SL vs Spot 1%
 MIN_OPT_OI = 50          # Minimum OI for tradeable liquidity (else auto-SKIP)
@@ -254,11 +255,14 @@ def scan_symbol(sym, today_ist, ndir):
         df.index = df.index.tz_localize("UTC").tz_convert("Asia/Kolkata") if df.index.tz is None else df.index.tz_convert("Asia/Kolkata")
         df["Date"], df["HM"] = df.index.date, df.index.strftime("%H:%M")
 
-        prev_daily = df[df["Date"] < today_ist].groupby("Date").agg(dh=("High", "max"), dl=("Low", "min"))
+        prev_daily = df[df["Date"] < today_ist].groupby("Date").agg(dh=("High", "max"), dl=("Low", "min"), dc=("Close", "last"))
         if len(prev_daily) < 6:
             return None, True
         drng = prev_daily["dh"] - prev_daily["dl"]
         if not (float(drng.iloc[-1]) < float(drng.iloc[-6:-1].mean())):
+            return None, True
+        adr10 = float(((drng / prev_daily["dc"]) * 100.0).tail(10).mean())
+        if adr10 < MIN_ADR_PCT:
             return None, True
 
         tdf = df[df["Date"] == today_ist]
@@ -293,7 +297,7 @@ def scan_symbol(sym, today_ist, ndir):
             "sl": cl * (1 - SL_PCT) if side == "CE" else cl * (1 + SL_PCT),
             "tgt": cl * (1 + TGT_PCT) if side == "CE" else cl * (1 - TGT_PCT),
             "rng_pct": (rng / op) * 100, "body_pct": (abs(cl - op) / rng) * 100,
-            "rvol": rvol, "nifty": "UP" if nd == 1 else ("DN" if nd == -1 else "?"),
+            "rvol": rvol, "adr": adr10, "nifty": "UP" if nd == 1 else ("DN" if nd == -1 else "?"),
         }, True
     except Exception:
         return None, False
@@ -312,7 +316,7 @@ def main():
     failed = len(FO_SYMBOLS) - ok_cnt
     ts = now_ist.strftime("%d %b %Y, %H:%M IST")
     if not matches:
-        send_telegram(f"Mohit v8.2+NIFTY Breakout ({ts})\nNo Top-1 NR + NIFTY-Aligned match\nNext scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)")
+        send_telegram(f"Mohit v8.3+NIFTY Breakout ({ts})\nNo Top-1 NR + ADR>=2.5% + NIFTY match\nNext scan in 15 min | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)")
         return
     matches.sort(key=lambda x: x["rvol"], reverse=True)
     top = matches[0]
@@ -392,11 +396,11 @@ def main():
             f"Chain Note:   {ferr}"
         )
     send_telegram(
-        f"Mohit v8.2+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
+        f"Mohit v8.3+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
         f"{opt_txt}\n------------------------\n"
-        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+3%)\n"
-        f"RR: Strict 1:3 | Hard Exit: 3:15 PM IST\n"
-        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | NR: YES | NIFTY: {top['nifty']}\n"
+        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+2%)\n"
+        f"RR: Strict 1:2 | Hard Exit: 3:15 PM IST\n"
+        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | ADR: {top['adr']:.1f}% | NR: YES | NIFTY: {top['nifty']}\n"
         f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
     )
 
