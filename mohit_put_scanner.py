@@ -345,11 +345,9 @@ def main():
         a_ok, i_ok = (len(a_bad) == 0), (bool(itm) and len(i_bad) == 0)
 
         if not a_ok and not i_ok:
-            hdr_txt = (
-                f"SKIP — ILLIQUID / NO LTP (TRADE MAT LO!)\n"
-                f"  Strike: {a['symbol']} [{fd['src']}]\n"
-                f"  ATM Reason: {', '.join(a_bad)}\n"
-                f"  1-ITM Reason: {', '.join(i_bad)}"
+            msg = (
+                f"SKIP: {a['symbol']}\n"
+                f"Reason: Illiquid / No LTP (Trade Mat Lo)"
             )
         else:
             if a_ok and i_ok:
@@ -358,51 +356,26 @@ def main():
                     (atm_spr_pct > 2.5 and itm["oi"] >= a["oi"]) or
                     (itm["oi"] > a["oi"] * 1.25)
                 )
-                pick, pick_lbl = (itm, "1-ITM") if use_itm else (a, "ATM")
-                reason = "better OI / tight spread" if use_itm else "default liquid ATM"
+                pick = itm if use_itm else a
             elif i_ok:
-                pick, pick_lbl, reason = itm, "1-ITM", "ATM illiquid — switched to liquid 1-ITM"
+                pick = itm
             else:
-                pick, pick_lbl, reason = a, "ATM", "default liquid ATM"
+                pick = a
             max_buy = pick["ltp"] * 1.15
-            hdr_txt = (
-                f"PICK ({pick_lbl}): {pick['symbol']} [{fd['src']}]\n"
-                f"  Why: {reason} | Limit | 1 Lot | Only 1st alert/day\n"
-                f"  Max Buy: ₹{max_buy:.2f} (upar ho to SKIP — No Chase!)\n"
-                f"  OPT EXIT (1.15x buf): SL ₹{pick['opt_sl']:.2f} / TGT ₹{pick['opt_tgt']:.2f} | 3:15 PM"
-            )
-
-        opt_txt = (
-            f"{hdr_txt}\n"
-            f"------------------------\n"
-            f"ATM: {a['symbol']}\n"
-            f"  LTP: ₹{a['ltp']:.2f} | Bid/Ask: ₹{a['bid']:.2f}/₹{a['ask']:.2f} (Spr ₹{a['spread']:.2f})\n"
-            f"  OI: {a['oi']:,} (Chg {a['coi']:+,}) | IV: {a['iv']:.1f}% | ~Δ {a['delta']:.2f}\n"
-            f"  Est Opt SL: ₹{a['opt_sl']:.2f} | Est Opt TGT: ₹{a['opt_tgt']:.2f}"
-        )
-        if itm:
-            opt_txt += (
-                f"\nAlt 1-ITM: {itm['symbol']}\n"
-                f"  LTP: ₹{itm['ltp']:.2f} | OI: {itm['oi']:,} (Chg {itm['coi']:+,}) | IV: {itm['iv']:.1f}%\n"
-                f"  Est Opt SL: ₹{itm['opt_sl']:.2f} | Est Opt TGT: ₹{itm['opt_tgt']:.2f}"
+            msg = (
+                f"BUY: {pick['symbol']}\n"
+                f"Buy: ₹{pick['ltp']:.2f} (Max: ₹{max_buy:.2f})\n"
+                f"SL: ₹{pick['opt_sl']:.2f}\n"
+                f"TGT: ₹{pick['opt_tgt']:.2f}\n"
+                f"Exit: 3:15 PM | 1 Lot"
             )
     else:
-        st, sk = get_strike_step(top["entry"]), round_atm_strike(top["entry"])
-        ir = (sk - st) if top["side"] == "CE" else (sk + st)
-        ir_s = int(ir) if st >= 5 else ir
-        opt_txt = (
-            f"Option (ATM): {top['sym']} {exp_lbl} {sk} {top['side']}\n"
-            f"Alt (1-ITM):  {top['sym']} {exp_lbl} {ir_s} {top['side']}\n"
-            f"Chain Note:   {ferr}"
+        sk = round_atm_strike(top["entry"])
+        msg = (
+            f"BUY: {top['sym']} {exp_lbl} {sk} {top['side']}\n"
+            f"Check live LTP / SL / TGT (Chain offline)"
         )
-    send_telegram(
-        f"Mohit v8.3+NIFTY | TOP-1 ALERT\n{ts} (Bar: {top['hm']})\n------------------------\n"
-        f"{opt_txt}\n------------------------\n"
-        f"Spot Entry: ₹{top['entry']:.2f} | SL: ₹{top['sl']:.2f} (-1%) | TGT: ₹{top['tgt']:.2f} (+2%)\n"
-        f"RR: Strict 1:2 | Hard Exit: 3:15 PM IST\n"
-        f"Strength: Range {top['rng_pct']:.2f}% | Body {top['body_pct']:.0f}% | RVol {top['rvol']:.2f}x | ADR: {top['adr']:.1f}% | NR: YES | NIFTY: {top['nifty']}\n"
-        f"Matches: {len(matches)} (ONLY Top-1) | Scanned: {ok_cnt}/{len(FO_SYMBOLS)} OK ({failed} failed)"
-    )
+    send_telegram(msg)
 
 if __name__ == "__main__":
     main()
